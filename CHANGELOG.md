@@ -1,4 +1,6 @@
 # Changelog
+## 2.0.12 — 2026-12-01
+Every account row now always shows its plan and credits (`used/total`) from the last known snapshot, and keeps its own sync button next to the connectivity test. Both were hidden when auto-refresh was off, so rows showed only the region and the health dot until a manual sync.
 
 ## 2.0.11 — 2026-11-06
 
