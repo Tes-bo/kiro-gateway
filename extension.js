@@ -571,8 +571,116 @@ function tr(s) {
   return text;
 }
 
+const relayLocal = require("./relay-local.js");
+const relayStore = relayLocal.createStore();
+let localRelay = null;
+let relayStorageFailed = false;
+let relayEpoch = 0;
+
+function refreshLocalRelay(apply = true) {
+  let next = null;
+  let failed = relayStorageFailed;
+  try {
+    next = relayStore.read();
+    if (next) failed = false;
+    else if (localRelay) failed = true;
+  } catch { failed = true; }
+  if (failed === relayStorageFailed && next?.revision === localRelay?.revision) return;
+  if (failed) log("Host relay storage is unavailable or unsafe; relay credentials disabled.");
+  relayStorageFailed = failed;
+  const old = localRelay;
+  localRelay = next;
+  relayEpoch++;
+  relay.invalidateRelayCaches();
+  panelProvider?.pushState();
+  if (apply && (old?.mode !== next?.mode || old?.legacy !== next?.legacy ||
+      old?.prefs.baseUrl !== next?.prefs.baseUrl || old?.prefs.apiKey !== next?.prefs.apiKey ||
+      old?.ports?.krs !== next?.ports?.krs || old?.ports?.cps !== next?.ports?.cps || failed)) {
+    applyState({ silent: true }).catch(() => log("Host relay listener update failed."));
+  }
+}
+
+function saveLocalRelay(expected, update) {
+  if (relayStorageFailed) throw new Error("Resolve the host relay storage error before saving.");
+  try {
+    relayStore.update(expected, { mode: getMode(), legacy: true, prefs: { ...relayLocal.DEFAULTS }, ports: getRelayPorts(), presets: [], selected: null }, update);
+  } finally { refreshLocalRelay(); }
+}
+
+function publicRelayState() {
+  const { apiKey, ...prefs } = relayPrefs();
+  const snapshot = relay.relaySnapshot();
+  // Do not expose a legacy URL that embeds credentials or query tokens, or upstream error bodies.
+  try { relayLocal.relayUrl(snapshot.baseUrl); }
+  catch { snapshot.baseUrl = snapshot.messagesUrl = ""; }
+  if (snapshot.models.error) snapshot.models.error = "Relay model request failed.";
+  return { ...prefs, ...snapshot, hasKey: !!apiKey, revision: localRelay?.revision ?? null, epoch: relayEpoch,
+    selectedName: localRelay?.presets.find((p) => p.id === localRelay.selected)?.name || "" };
+}
+
+async function manageRelayPresets() {
+  refreshLocalRelay();
+  const revision = localRelay?.revision ?? null;
+  const presets = localRelay?.presets || [];
+  const en = uiLocale() === "en";
+  const label = (english, chinese) => en ? english : chinese;
+  const actions = [
+    { id: "add", label: label("Add preset…", "新增预设…") },
+    { id: "save", label: label("Save current relay as preset…", "将当前中转站保存为预设…") },
+    ...(!localRelay || localRelay.legacy ? [{ id: "import", label: label("Import legacy relay settings…", "导入旧版中转站配置…") }] : []),
+    ...(presets.length ? [{ id: "delete", label: label("Delete preset…", "删除预设…") }] : []),
+    { id: "reset", label: label("Reset active relay…", "重置当前中转站…") },
+  ];
+  const item = await vscode.window.showQuickPick([
+    ...presets.map((preset) => ({ id: "select", preset, label: preset.name,
+      description: preset.id === localRelay.selected ? label("Active", "当前使用") : "" })),
+    ...actions,
+  ].map(({ preset, ...action }) => ({ ...action, presetId: preset?.id })), { placeHolder: label("Relay presets on this host", "本机中转站预设") });
+  if (!item) return;
+  if (item.id === "select") {
+    const preset = presets.find((p) => p.id === item.presetId);
+    if (!preset) return;
+    saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: preset.id,
+      prefs: relayLocal.patchPrefs(relayPrefs(), { baseUrl: preset.baseUrl, apiKey: preset.apiKey }) }));
+    return;
+  }
+  if (item.id === "delete") {
+    const selected = await vscode.window.showQuickPick(presets.map(({ id, name }) => ({ id, label: name })));
+    if (!selected) return;
+    saveLocalRelay(revision, (s) => ({ ...s, selected: s.selected === selected.id ? null : s.selected,
+      presets: s.presets.filter((p) => p.id !== selected.id) }));
+    return;
+  }
+  const confirm = label("Confirm", "确认");
+  if (item.id === "reset") {
+    if (await vscode.window.showWarningMessage(label("Clear the active relay URL, key and parameters on this host? Named presets are kept.", "清除本机当前中转站地址、密钥和参数？命名预设将保留。"), { modal: true }, confirm) !== confirm) return;
+    saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: null, prefs: { ...relayLocal.DEFAULTS } }));
+    return;
+  }
+  if (item.id === "import" && await vscode.window.showWarningMessage(label("Copy the effective legacy settings, including the relay key, to private storage on this host? The old settings are not removed.", "将当前生效的旧版配置（含密钥）复制到本机私有存储？旧配置不会删除。"), { modal: true }, confirm) !== confirm) return;
+  const name = (await vscode.window.showInputBox({ prompt: label("Preset name", "预设名称"),
+    validateInput: (v) => !v.trim() || v.trim().length > 80 ? label("Enter 1–80 characters", "请输入 1–80 个字符") :
+      presets.some((p) => p.name === v.trim()) ? label("Name already exists", "名称已存在") : undefined }))?.trim();
+  if (!name) return;
+  let source = item.id === "import" ? legacyRelayPrefs() : relayPrefs();
+  if (item.id === "add") {
+    const baseUrl = await vscode.window.showInputBox({ prompt: label("Relay URL", "中转站地址") });
+    if (baseUrl === undefined) return;
+    if (!relayLocal.relayUrl(baseUrl)) throw new Error("A relay URL is required.");
+    const apiKey = await vscode.window.showInputBox({ prompt: label("Relay key", "中转站密钥"), password: true });
+    if (apiKey === undefined) return;
+    source = { ...source, baseUrl, apiKey };
+  } else if (item.id === "save" && (!localRelay || localRelay.legacy)) {
+    throw new Error(label("Import legacy settings explicitly or add a new preset.", "请先显式导入旧配置或新增预设。"));
+  }
+  const prefs = relayLocal.patchPrefs(relayLocal.DEFAULTS, source);
+  if (!prefs.baseUrl || !prefs.apiKey) throw new Error(label("A relay URL and key are required.", "必须同时提供中转站地址和密钥。"));
+  const preset = { id: crypto.randomUUID(), name, baseUrl: prefs.baseUrl, apiKey: prefs.apiKey };
+  saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: preset.id, prefs, presets: [...s.presets, preset] }));
+}
+
 function getMode() {
-  return get("mode", MODE_OFFICIAL) === MODE_RELAY ? MODE_RELAY : MODE_OFFICIAL;
+  return (localRelay?.mode ?? get("mode", MODE_OFFICIAL)) === MODE_RELAY ? MODE_RELAY : MODE_OFFICIAL;
 }
 function isRelayMode() {
   return getMode() === MODE_RELAY;
@@ -580,14 +688,14 @@ function isRelayMode() {
 function modeLabel() {
   return tr(MODE_LABEL[getMode()] || getMode());
 }
-async function setMode(mode) {
+async function setMode(mode, revision) {
   const next = mode === MODE_RELAY ? MODE_RELAY : MODE_OFFICIAL;
   if (next === getMode()) return next;
-  await set("mode", next);
+  saveLocalRelay(revision, (s) => ({ ...s, mode: next }));
   return next;
 }
 function getRelayPorts() {
-  const p = get("relayPorts", {}) || {};
+  const p = localRelay?.ports ?? (get("relayPorts", {}) || {});
   return { krs: Number(p.krs) || 19830, cps: Number(p.cps) || 19831 };
 }
 // The port the current mode actually uses. Endpoint redirect, health checks, and server bind all follow it.
@@ -596,6 +704,10 @@ function activePorts() {
 }
 // All relay-mode config, packed into one object for relay.js (it does not know vscode's configuration API).
 function relayPrefs() {
+  if (relayStorageFailed) return { ...relayLocal.DEFAULTS };
+  return localRelay && !localRelay.legacy ? localRelay.prefs : legacyRelayPrefs();
+}
+function legacyRelayPrefs() {
   return {
     baseUrl: get("relayBaseUrl", ""),
     apiKey: get("relayApiKey", ""),
@@ -4411,6 +4523,13 @@ function redirectRegions() {
 function userSettingsPath() {
   try {
     const gs = extContext.globalStorageUri.fsPath;
+    if (vscode.env.remoteName) {
+      // Remote user settings are served from <server-data>/Machine/settings.json,
+      // while extension global storage lives under <server-data>/User.
+      let user = path.dirname(gs);
+      while (user !== path.dirname(user) && path.basename(user) !== "User") user = path.dirname(user);
+      return path.basename(user) === "User" ? path.join(path.dirname(user), "Machine", "settings.json") : "";
+    }
     return path.join(path.resolve(gs, "..", ".."), "settings.json");
   } catch {
     return "";
@@ -4527,9 +4646,90 @@ async function updateWithRetry(cw, key, value, attempts = 4) {
   }
   throw lastErr;
 }
+// Capture only the remote Machine property, never the merged configuration.
+// The private sidecar survives extension-host reloads and is not a legacy backup.
+function remoteMachineEndpoint(key, expected) {
+  const file = userSettingsPath();
+  if (!file) return { changed: false, ok: false };
+  const snapshot = file + ".kiro-gateway-endpoint-v1-" + key + ".json";
+  const lock = file + ".kiro-gateway-endpoints.lock";
+  const setting = fullEndpointKey(key);
+  const equal = require("node:util").isDeepStrictEqual;
+  const own = (obj) => Object.hasOwn(obj, setting)
+    ? { present: true, value: obj[setting] } : { present: false };
+  function read(target) {
+    let raw;
+    try { raw = fsMod.readFileSync(target, "utf8"); }
+    catch (e) { if (e.code === "ENOENT") return undefined; throw e; }
+    // Match whole strings first so neither replacement can alter their values.
+    const data = JSON.parse(raw.replace(/^\uFEFF/, "")
+      .replace(/"(?:\\[\s\S]|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (s) => s.startsWith('"') ? s : " ")
+      .replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g, (s) => s === "," ? "" : s));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid settings object");
+    return data;
+  }
+  function write(target, data, mode) {
+    const tmp = target + "." + crypto.randomUUID() + ".tmp";
+    fsMod.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode });
+    try { fsMod.renameSync(tmp, target); }
+    finally { if (fsMod.existsSync(tmp)) fsMod.unlinkSync(tmp); }
+  }
+  let locked = false;
+  try {
+    if (expected === undefined && !fsMod.existsSync(snapshot)) return { changed: false, ok: true };
+    fsMod.mkdirSync(path.dirname(file), { recursive: true });
+    fsMod.mkdirSync(lock, { mode: 0o700 });
+    locked = true;
+    const obj = read(file) ?? {};
+    const current = own(obj);
+    const saved = read(snapshot);
+    if (saved && (typeof saved.original?.present !== "boolean" ||
+      saved.original.present !== Object.hasOwn(saved.original, "value") ||
+      !Array.isArray(saved.applied) || !saved.applied.length || !saved.applied.every(Array.isArray))) {
+      throw new Error("Invalid endpoint snapshot");
+    }
+    const owned = saved && current.present && saved.applied.some((value) => equal(value, current.value));
+    const mode = fsMod.existsSync(file) ? fsMod.statSync(file).mode & 0o777 : 0o600;
+    if (expected === undefined) {
+      if (!saved) return { changed: false, ok: true };
+      if (!owned || equal(current, saved.original)) {
+        fsMod.unlinkSync(snapshot);
+        return { changed: false, ok: true };
+      }
+      if (saved.original.present) obj[setting] = saved.original.value;
+      else delete obj[setting];
+      write(file, obj, mode);
+      if (!equal(own(read(file)), saved.original)) throw new Error("Restore verification failed");
+      fsMod.unlinkSync(snapshot);
+      return { changed: true, ok: true };
+    }
+    if (endpointListsEqual(current.value, expected)) return { changed: false, ok: true };
+    // Persist the original before touching Machine settings. On a port change,
+    // either the old or new override may be on disk after an interrupted write.
+    write(snapshot, {
+      original: owned ? saved.original : current,
+      applied: owned ? [current.value, expected] : [expected],
+    }, 0o600);
+    obj[setting] = expected;
+    write(file, obj, mode);
+    if (!equal(own(read(file)), { present: true, value: expected })) throw new Error("Override verification failed");
+    return { changed: true, ok: true };
+  } catch (e) {
+    log("!! Remote Machine endpoint operation failed for " + setting + " (" + (e?.code || "invalid state or verification failure") + ")");
+    return { changed: false, ok: false };
+  } finally {
+    if (locked) {
+      try { fsMod.rmdirSync(lock); } catch { log("!! Could not remove remote Machine endpoint lock"); }
+    }
+  }
+}
 async function overrideEndpoint(key, port, backupKey) {
   const cw = vscode.workspace.getConfiguration("codewhisperer.config");
   const expected = endpointOverride(port);
+  if (vscode.env.remoteName) {
+    if (hasHigherScopeConflict(cw, key, expected)) return { changed: false, ok: false };
+    return remoteMachineEndpoint(key, expected);
+  }
   const effective = cw.get(key) ?? [];
   const disk = readEndpointFromSettingsFile(key);
   if (!globalThis[backupKey]) {
@@ -4589,6 +4789,7 @@ async function overrideEndpoint(key, port, backupKey) {
   return { changed: false, ok: false };
 }
 async function restoreEndpoint(key, backupKey) {
+  if (vscode.env.remoteName) return remoteMachineEndpoint(key).changed;
   const cw = vscode.workspace.getConfiguration("codewhisperer.config");
   let restore = globalThis[backupKey] ?? [];
   if (Array.isArray(restore) && restore.some((e) => /127\.0\.0\.1|localhost/.test(e?.endpoint ?? ""))) restore = [];
@@ -6640,6 +6841,7 @@ async function _applyStateImpl(opts = {}) {
 async function switchModeTo(mode) {
   const next = mode === MODE_RELAY ? MODE_RELAY : MODE_OFFICIAL;
   if (next === getMode()) return getMode();
+  const revision = localRelay?.revision ?? null;
   const current = modeLabel();
   const target = tr(MODE_LABEL[next] || next);
   const confirm = tr("切换并重新加载");
@@ -6651,7 +6853,7 @@ async function switchModeTo(mode) {
     confirm
   );
   if (pick !== confirm) return getMode();
-  await setMode(next);
+  await setMode(next, revision);
   // Drop the previous site's model list and usage cache.
   relay.invalidateRelayCaches();
   await applyState({ silent: true });
@@ -6716,7 +6918,7 @@ class ControlPanelProvider {
       // Two modes: mode decides which set of config the panel shows, and relay* is the whole state on the relay side.
       mode: getMode(),
       relayPorts: getRelayPorts(),
-      relay: { ...relayPrefs(), ...relay.relaySnapshot() },
+      relay: publicRelayState(),
       registered: rh.registered,
       obsolete: rh.obsolete,
       hideApiKey: getHideApiKey(),
@@ -6853,6 +7055,7 @@ class ControlPanelProvider {
   async onMessage(msg) {
     switch (msg.type) {
       case "ready":
+        refreshLocalRelay();
         this.pushState();
         break;
       // --- Generate endpoints / liveness / auto-approve -------------------------------------
@@ -6919,67 +7122,57 @@ class ControlPanelProvider {
         await set("language", next);
         break;
       }
+      case "manageRelayPresets":
+        await manageRelayPresets();
+        break;
       case "setRelay": {
-        // The panel submits the whole draft at once: address, Key, and the translation parameters are persisted together, so writing config item by item
-        // does not let an intermediate state fire applyState several times.
-        const patch = msg.patch && typeof msg.patch === "object" ? msg.patch : {};
-        const FIELDS = {
-          baseUrl: "relayBaseUrl",
-          apiKey: "relayApiKey",
-          maxTokens: "relayMaxTokens",
-          thinking: "relayThinking",
-          thinkingBudget: "relayThinkingBudget",
-          effortMode: "relayEffortMode",
-          effortBudgets: "relayEffortBudgets",
-          modelMapping: "relayModelMapping",
-          interceptIntentClassifier: "relayInterceptIntentClassifier",
-          promptCaching: "relayPromptCaching",
-        };
-        let credsChanged = false;
-        for (const [field, confKey] of Object.entries(FIELDS)) {
-          if (!(field in patch)) continue;
-          let v = patch[field];
-          if (field === "baseUrl" || field === "apiKey") v = String(v || "").trim();
-          if (field === "maxTokens" || field === "thinkingBudget") v = Number(v) || 0;
-          if (field === "interceptIntentClassifier") v = !!v;
-          if ((field === "baseUrl" || field === "apiKey") && v !== get(confKey, "")) credsChanged = true;
-          await set(confKey, v);
-        }
-        if (credsChanged) relay.invalidateRelayCaches();
-        // In relay mode, changing the address or the Key changes the "are the credentials complete" conclusion, and the endpoints have to be taken over again.
-        if (isRelayMode()) await applyState({ silent: true });
-        this.pushState();
+        const patch = msg.patch && typeof msg.patch === "object" ? { ...msg.patch } : {};
+        if (!String(patch.apiKey || "").trim()) delete patch.apiKey;
+        saveLocalRelay(msg.revision, (s) => {
+          const previous = s.legacy ? { ...legacyRelayPrefs(), apiKey: "" } : s.prefs;
+          const prefs = relayLocal.patchPrefs(previous, patch);
+          if (s.legacy && !prefs.apiKey && legacyRelayPrefs().apiKey && prefs.baseUrl) {
+            throw new Error("Enter a new relay key or use Relay Presets to explicitly import the legacy settings.");
+          }
+          const selected = prefs.baseUrl === previous.baseUrl && prefs.apiKey === previous.apiKey ? s.selected : null;
+          return { ...s, legacy: false, prefs, selected };
+        });
+        this.post({ type: "relaySaved", requestId: msg.requestId });
         this.post({ type: "toast", message: "中转站配置已保存" });
         break;
       }
       case "testRelay": {
+        const epoch = relayEpoch;
         this.post({ type: "relayTesting" });
         try {
           const r = await relay.testRelayConnection();
-          this.post({ type: "relayTestResult", ...r });
-        } catch (e) {
-          this.post({ type: "relayTestResult", ok: false, message: e?.message || String(e) });
+          if (epoch === relayEpoch) this.post({ type: "relayTestResult", ...r });
+        } catch {
+          if (epoch === relayEpoch) this.post({ type: "relayTestResult", ok: false, message: "Relay test failed." });
         }
         this.pushState();
         break;
       }
       case "refreshRelayModels": {
+        const epoch = relayEpoch;
         this.post({ type: "relayModelsLoading" });
         try {
           await relay.fetchRelayModels(true);
-          this.post({ type: "relayModels", ...relay.relaySnapshot().models });
-        } catch (e) {
-          this.post({ type: "relayModels", error: e?.message || String(e), count: 0, ids: [] });
+          if (epoch === relayEpoch) this.post({ type: "relayModels", ...publicRelayState().models });
+        } catch {
+          if (epoch === relayEpoch) this.post({ type: "relayModels", error: "Relay model request failed.", count: 0, ids: [] });
         }
         this.pushState();
         break;
       }
       case "fetchRelayUsage": {
+        const epoch = relayEpoch;
         this.post({ type: "relayUsageLoading" });
         try {
-          this.post({ type: "relayUsage", ...(await relay.fetchRelayUsage(!!msg.force)) });
-        } catch (e) {
-          this.post({ type: "relayUsage", ok: false, message: e?.message || String(e) });
+          const result = await relay.fetchRelayUsage(!!msg.force);
+          if (epoch === relayEpoch) this.post({ type: "relayUsage", ...result });
+        } catch {
+          if (epoch === relayEpoch) this.post({ type: "relayUsage", ok: false, message: "Relay usage request failed." });
         }
         break;
       }
@@ -7680,6 +7873,9 @@ function syncAutoAllow(why) {
 // ---------------------------------------------------------------------------
 async function activate(context) {
   extContext = context;
+  refreshLocalRelay(false);
+  const relayPoll = setInterval(refreshLocalRelay, 2000);
+  context.subscriptions.push({ dispose: () => clearInterval(relayPoll) });
   loadStats();
   // Restore the judgments for invalid / quota exhausted / suspended: these accounts should not be probed again after a window reload either.
   loadKeyHealth();
@@ -7833,8 +8029,9 @@ async function activate(context) {
       // operation), so clear it and probe again.
       if (hit("region")) resetEndpointUnsupported();
       // Config items that affect proxy binding or endpoint redirect all have to run applyState again after a change.
-      const needsApply = ["enabled", "apiKeys", "activeApiKey", "region", "ports",
-        "mode", "relayBaseUrl", "relayApiKey", "relayPorts"].some(hit);
+      const needsApply = ["enabled", "apiKeys", "activeApiKey", "region", "ports"].some(hit) ||
+        (!localRelay && ["mode", "relayPorts"].some(hit)) ||
+        (!relayStorageFailed && (!localRelay || localRelay.legacy) && ["relayBaseUrl", "relayApiKey"].some(hit));
       // Config items that only affect translation behavior do not need the server rebound. Refreshing the panel is enough.
       const relayTweaked = ["relayMaxTokens", "relayThinking", "relayThinkingBudget",
         "relayEffortMode", "relayEffortBudgets", "relayModelMapping",
@@ -7845,7 +8042,10 @@ async function activate(context) {
         try { await syncKeyAddedAt(); } catch {}
       }
       // Once the site or the Key changes, the previous site's model list and usage figures must not be reused.
-      if (hit("relayBaseUrl") || hit("relayApiKey")) relay.invalidateRelayCaches();
+      if ((!localRelay || localRelay.legacy) && ["relayBaseUrl", "relayApiKey"].some(hit)) {
+        relayEpoch++;
+        relay.invalidateRelayCaches();
+      }
       if (needsApply) await applyState({ silent: true });
       panelProvider && panelProvider.pushState();
     })

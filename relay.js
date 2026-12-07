@@ -361,7 +361,9 @@ function parseModelList(text) {
     });
 }
 
+let _relayGeneration = 0;
 async function fetchRelayModels(force = false) {
+  const generation = _relayGeneration;
   const now = Date.now();
   if (!force && _modelCache.length && now - _modelCacheAt < MODEL_TTL_MS) return _modelCache;
   const apiKey = relayApiKey();
@@ -376,6 +378,7 @@ async function fetchRelayModels(force = false) {
     try {
       const res = await requestUpstream("GET", url, buildModelHeaders(style, apiKey), undefined, PROBE_TIMEOUT_MS);
       const text = await readBody(res.body);
+      if (generation !== _relayGeneration) return [];
       // 401/403 means this auth style is the wrong fit; try the other one, and do not treat it as a hard error.
       if (res.statusCode === 401 || res.statusCode === 403) {
         lastErr = "HTTP " + res.statusCode + "（认证方式 " + style + " 被拒）";
@@ -394,6 +397,7 @@ async function fetchRelayModels(force = false) {
       }
       return _modelCache;
     } catch (e) {
+      if (generation !== _relayGeneration) return [];
       lastErr = e?.message || String(e);
     }
   }
@@ -1809,7 +1813,7 @@ async function tryKiro2cc() {
 }
 
 // OpenAI-compatible billing API: subscription quota plus cumulative spend. A generic fallback.
-async function tryBilling() {
+async function tryBilling(generation) {
   const key = relayApiKey();
   const auth = { Authorization: "Bearer " + key };
   const sub = await getJson(resolveRootUrl("/v1/dashboard/billing/subscription"), auth);
@@ -1824,6 +1828,7 @@ async function tryBilling() {
     const p = (n) => String(n).padStart(2, "0");
     const ymd = (d) => d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
     const end = ymd(new Date(Date.now() + 86400000));
+    if (generation !== _relayGeneration) return null;
     const usage = await getJson(
       resolveRootUrl("/v1/dashboard/billing/usage?start_date=2020-01-01&end_date=" + end), auth);
     usedUsd = (Number(usage.total_usage) || 0) / 100; // This API's unit is cents
@@ -1863,10 +1868,13 @@ async function fetchRelayUsage(force = false) {
     ? [cached, ...USAGE_PROBE_ORDER.filter((s) => s !== cached)]
     : USAGE_PROBE_ORDER;
 
+  const generation = _relayGeneration;
   const tried = [];
   for (const source of order) {
+    if (generation !== _relayGeneration) return { ok: false };
     try {
-      const hit = await USAGE_PROBES[source]();
+      const hit = await USAGE_PROBES[source](generation);
+      if (generation !== _relayGeneration) return { ok: false };
       if (hit) {
         rememberUsageSource(source);
         log("[中转站] 用量接口: " + (USAGE_SOURCE_LABEL[source] || source));
@@ -1883,6 +1891,7 @@ async function fetchRelayUsage(force = false) {
       tried.push(source + " " + shortErr(e));
     }
   }
+  if (generation !== _relayGeneration) return { ok: false };
   clearUsageSource();
   return {
     ok: false,
@@ -1902,6 +1911,7 @@ function shortErr(e) {
 // Connectivity test: the "Test connection" button on the panel. It only fetches the model list, sends no generation request, and costs nothing.
 // ---------------------------------------------------------------------------
 async function testRelayConnection() {
+  const generation = _relayGeneration;
   const base = baseUrlRaw();
   const key = relayApiKey();
   if (!base) return { ok: false, message: "请先填写中转站地址" };
@@ -1914,6 +1924,7 @@ async function testRelayConnection() {
     try {
       const res = await requestUpstream("GET", url, buildModelHeaders(style, key), undefined, PROBE_TIMEOUT_MS);
       const text = await readBody(res.body);
+      if (generation !== _relayGeneration) return { ok: false };
       const ms = Date.now() - started;
       if (res.statusCode === 401 || res.statusCode === 403) {
         lastErr = "HTTP " + res.statusCode + "（认证被拒）";
@@ -1964,6 +1975,7 @@ function relaySnapshot() {
 
 // When the config changes (address / key), invalidate every cache so data from the previous site is not shown.
 function invalidateRelayCaches() {
+  _relayGeneration++;
   clearModelCache();
   clearUsageSource();
   _modelAuthStyle = "";

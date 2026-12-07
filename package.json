@@ -2,7 +2,7 @@
 	"name": "kiro-gateway",
 	"displayName": "Kiro Gateway",
 	"description": "Route Kiro's built-in chat through your own API key, JSON login, or an Anthropic-compatible relay.",
-	"version": "2.0.12",
+	"version": "2.0.13",
 	"publisher": "tesbo",
 	"license": "MIT",
 	"repository": {
@@ -36,6 +36,7 @@
 		"*"
 	],
 	"main": "./extension.js",
+	"extensionKind": ["workspace"],
 	"scripts": {
 		"build:webview": "npm --prefix webview-ui install --no-audit --no-fund && npm --prefix webview-ui run build:prod",
 		"package": "npx --yes @vscode/vsce@latest package --allow-star-activation"

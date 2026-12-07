@@ -1,4 +1,6 @@
 # Changelog
+## 2.0.13 — 2026-12-07
+Relay presets and credentials can be stored privately on the host running Gateway. Remote endpoint overrides stay in that host's Machine settings and restore only values Gateway replaced, including settings that were originally absent.
 ## 2.0.12 — 2026-12-01
 Every account row now always shows its plan and credits (`used/total`) from the last known snapshot, and keeps its own sync button next to the connectivity test. Both were hidden when auto-refresh was off, so rows showed only the region and the health dot until a manual sync.
 
