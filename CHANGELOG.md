@@ -1,4 +1,6 @@
 # Changelog
+## 2.0.14 — 2026-12-08
+Relay presets save themselves. Every relay URL and key you save or apply is kept as a preset on this host (the same URL with another key is a separate preset), and the active pair is added once on upgrade. The relay form has a preset dropdown to switch, rename or delete presets; deleting a preset does not change the running relay. A 清空 button clears the active relay and keeps the presets, and an 导入旧版配置 button appears only while legacy settings can be imported. The 中转站预设 button and its quick pick are gone. The panel receives preset names and URL hints only, never keys.
 ## 2.0.13 — 2026-12-07
 Relay presets and credentials can be stored privately on the host running Gateway. Remote endpoint overrides stay in that host's Machine settings and restore only values Gateway replaced, including settings that were originally absent.
 ## 2.0.12 — 2026-12-01

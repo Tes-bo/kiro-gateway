@@ -475,6 +475,13 @@ const HOST_EN = {
   "已自动识别地区: ": "Region detected: ",
   "上一轮探活还没跑完，稍后再试": "The previous liveness check is still running. Try again shortly.",
   "中转站配置已保存": "Relay settings saved",
+  "已切换到中转站预设": "Switched to the relay preset",
+  "中转站预设已删除": "Relay preset deleted",
+  "该中转站预设已不存在": "That relay preset no longer exists",
+  "中转站预设已重命名": "Relay preset renamed",
+  "已清空当前中转站": "Active relay cleared",
+  "已导入旧版中转站配置": "Legacy relay settings imported",
+  "没有可导入的旧版中转站配置": "There are no legacy relay settings to import",
   "密钥不能为空": "The key cannot be empty",
   "该密钥或 JSON 凭证已存在": "That key or JSON credential already exists",
   "无法识别：请粘贴 ksk_ 密钥或 JSON 凭证（需含 refreshToken）": "Unrecognized. Paste a ksk_ key or a JSON credential that includes refreshToken.",
@@ -582,6 +589,11 @@ function refreshLocalRelay(apply = true) {
   let failed = relayStorageFailed;
   try {
     next = relayStore.read();
+    // One-time preset backfill, guarded by the store revision. A lost race (another window wrote first, or holds
+    // the lock) is ignored here and retried on the next refresh until the flag is set.
+    if (next && !next.presetsBackfilled) {
+      try { next = relayStore.update(next.revision, null, relayLocal.backfillPresets); } catch {}
+    }
     if (next) failed = false;
     else if (localRelay) failed = true;
   } catch { failed = true; }
@@ -603,7 +615,7 @@ function refreshLocalRelay(apply = true) {
 function saveLocalRelay(expected, update) {
   if (relayStorageFailed) throw new Error("Resolve the host relay storage error before saving.");
   try {
-    relayStore.update(expected, { mode: getMode(), legacy: true, prefs: { ...relayLocal.DEFAULTS }, ports: getRelayPorts(), presets: [], selected: null }, update);
+    relayStore.update(expected, { mode: getMode(), legacy: true, prefs: { ...relayLocal.DEFAULTS }, ports: getRelayPorts(), presets: [], selected: null, presetsBackfilled: true }, update);
   } finally { refreshLocalRelay(); }
 }
 
@@ -615,68 +627,85 @@ function publicRelayState() {
   catch { snapshot.baseUrl = snapshot.messagesUrl = ""; }
   if (snapshot.models.error) snapshot.models.error = "Relay model request failed.";
   return { ...prefs, ...snapshot, hasKey: !!apiKey, revision: localRelay?.revision ?? null, epoch: relayEpoch,
-    selectedName: localRelay?.presets.find((p) => p.id === localRelay.selected)?.name || "" };
+    canImportLegacy: canImportLegacyRelay(),
+    // id, name, a URL hint without user info/query/fragment, and the active flag. Never the key.
+    presets: relayStorageFailed ? [] : relayLocal.publicPresets(localRelay) };
 }
 
-async function manageRelayPresets() {
+// Used by the relay form's preset dropdown. Ids are checked against the store inside the
+// locked, revision-checked write, so a stale or forged id cannot apply or delete anything.
+function applyRelayPreset(id, revision) {
+  saveLocalRelay(revision, (s) => {
+    const preset = typeof id === "string" ? s.presets.find((p) => p.id === id) : null;
+    if (!preset) throw new Error("该中转站预设已不存在");
+    const previous = s.legacy ? legacyRelayPrefs() : s.prefs;
+    return { ...s, legacy: false, selected: preset.id,
+      prefs: relayLocal.patchPrefs(previous, { baseUrl: preset.baseUrl, apiKey: preset.apiKey }) };
+  });
+}
+
+// Deleting a preset never changes the running relay: the active URL, key and parameters stay as they are and only
+// the selection is cleared. The relay form's 清空 button clears the active relay.
+function deleteRelayPreset(id, revision) {
+  saveLocalRelay(revision, (s) => {
+    if (typeof id !== "string" || !s.presets.some((p) => p.id === id)) throw new Error("该中转站预设已不存在");
+    return { ...s, selected: s.selected === id ? null : s.selected, presets: s.presets.filter((p) => p.id !== id) };
+  });
+}
+
+// Legacy (pre-host-storage) relay settings can be imported only while this host has not saved its own relay yet,
+// and only when they hold both a URL and a key.
+function canImportLegacyRelay() {
+  if (relayStorageFailed || (localRelay && !localRelay.legacy)) return false;
+  const legacy = legacyRelayPrefs();
+  return !!(String(legacy.baseUrl || "").trim() && String(legacy.apiKey || "").trim());
+}
+async function renameRelayPreset(id) {
   refreshLocalRelay();
-  const revision = localRelay?.revision ?? null;
-  const presets = localRelay?.presets || [];
+  const preset = typeof id === "string" ? localRelay?.presets.find((p) => p.id === id) : null;
+  if (!preset) throw new Error("该中转站预设已不存在");
   const en = uiLocale() === "en";
-  const label = (english, chinese) => en ? english : chinese;
-  const actions = [
-    { id: "add", label: label("Add preset…", "新增预设…") },
-    { id: "save", label: label("Save current relay as preset…", "将当前中转站保存为预设…") },
-    ...(!localRelay || localRelay.legacy ? [{ id: "import", label: label("Import legacy relay settings…", "导入旧版中转站配置…") }] : []),
-    ...(presets.length ? [{ id: "delete", label: label("Delete preset…", "删除预设…") }] : []),
-    { id: "reset", label: label("Reset active relay…", "重置当前中转站…") },
-  ];
-  const item = await vscode.window.showQuickPick([
-    ...presets.map((preset) => ({ id: "select", preset, label: preset.name,
-      description: preset.id === localRelay.selected ? label("Active", "当前使用") : "" })),
-    ...actions,
-  ].map(({ preset, ...action }) => ({ ...action, presetId: preset?.id })), { placeHolder: label("Relay presets on this host", "本机中转站预设") });
-  if (!item) return;
-  if (item.id === "select") {
-    const preset = presets.find((p) => p.id === item.presetId);
-    if (!preset) return;
-    saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: preset.id,
-      prefs: relayLocal.patchPrefs(relayPrefs(), { baseUrl: preset.baseUrl, apiKey: preset.apiKey }) }));
-    return;
-  }
-  if (item.id === "delete") {
-    const selected = await vscode.window.showQuickPick(presets.map(({ id, name }) => ({ id, label: name })));
-    if (!selected) return;
-    saveLocalRelay(revision, (s) => ({ ...s, selected: s.selected === selected.id ? null : s.selected,
-      presets: s.presets.filter((p) => p.id !== selected.id) }));
-    return;
-  }
-  const confirm = label("Confirm", "确认");
-  if (item.id === "reset") {
-    if (await vscode.window.showWarningMessage(label("Clear the active relay URL, key and parameters on this host? Named presets are kept.", "清除本机当前中转站地址、密钥和参数？命名预设将保留。"), { modal: true }, confirm) !== confirm) return;
-    saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: null, prefs: { ...relayLocal.DEFAULTS } }));
-    return;
-  }
-  if (item.id === "import" && await vscode.window.showWarningMessage(label("Copy the effective legacy settings, including the relay key, to private storage on this host? The old settings are not removed.", "将当前生效的旧版配置（含密钥）复制到本机私有存储？旧配置不会删除。"), { modal: true }, confirm) !== confirm) return;
-  const name = (await vscode.window.showInputBox({ prompt: label("Preset name", "预设名称"),
-    validateInput: (v) => !v.trim() || v.trim().length > 80 ? label("Enter 1–80 characters", "请输入 1–80 个字符") :
-      presets.some((p) => p.name === v.trim()) ? label("Name already exists", "名称已存在") : undefined }))?.trim();
-  if (!name) return;
-  let source = item.id === "import" ? legacyRelayPrefs() : relayPrefs();
-  if (item.id === "add") {
-    const baseUrl = await vscode.window.showInputBox({ prompt: label("Relay URL", "中转站地址") });
-    if (baseUrl === undefined) return;
-    if (!relayLocal.relayUrl(baseUrl)) throw new Error("A relay URL is required.");
-    const apiKey = await vscode.window.showInputBox({ prompt: label("Relay key", "中转站密钥"), password: true });
-    if (apiKey === undefined) return;
-    source = { ...source, baseUrl, apiKey };
-  } else if (item.id === "save" && (!localRelay || localRelay.legacy)) {
-    throw new Error(label("Import legacy settings explicitly or add a new preset.", "请先显式导入旧配置或新增预设。"));
-  }
-  const prefs = relayLocal.patchPrefs(relayLocal.DEFAULTS, source);
-  if (!prefs.baseUrl || !prefs.apiKey) throw new Error(label("A relay URL and key are required.", "必须同时提供中转站地址和密钥。"));
-  const preset = { id: crypto.randomUUID(), name, baseUrl: prefs.baseUrl, apiKey: prefs.apiKey };
-  saveLocalRelay(revision, (s) => ({ ...s, legacy: false, selected: preset.id, prefs, presets: [...s.presets, preset] }));
+  const taken = (s, name) => s.presets.some((p) => p.id !== preset.id && p.name === name);
+  const name = (await vscode.window.showInputBox({ prompt: en ? "Preset name" : "预设名称", value: preset.name,
+    validateInput: (v) => !v.trim() || v.trim().length > relayLocal.PRESET_NAME_MAX ? (en ? "Enter 1–80 characters" : "请输入 1–80 个字符") :
+      taken(localRelay, v.trim()) ? (en ? "Name already exists" : "名称已存在") : undefined }))?.trim();
+  if (!name || name === preset.name) return false;
+  refreshLocalRelay();
+  saveLocalRelay(localRelay?.revision ?? null, (s) => {
+    if (!s.presets.some((p) => p.id === preset.id)) throw new Error("该中转站预设已不存在");
+    if (taken(s, name)) throw new Error(en ? "Name already exists" : "名称已存在");
+    return { ...s, presets: s.presets.map((p) => p.id === preset.id ? { ...p, name } : p) };
+  });
+  return true;
+}
+// Clears the active URL, key and parameters on this host. Saved presets are kept.
+async function resetActiveRelay(dirty) {
+  const en = uiLocale() === "en";
+  const confirm = en ? "Clear" : "清空";
+  const extra = dirty ? (en ? " Unsaved form changes are discarded." : "表单里未保存的修改也会丢弃。") : "";
+  if (await vscode.window.showWarningMessage((en ? "Clear the active relay URL, key and parameters on this host? Saved presets are kept." :
+    "清空本机当前中转站的地址、密钥和参数？已保存的预设会保留。") + extra, { modal: true }, confirm) !== confirm) return false;
+  refreshLocalRelay();
+  saveLocalRelay(localRelay?.revision ?? null, (s) => ({ ...s, legacy: false, selected: null, prefs: { ...relayLocal.DEFAULTS } }));
+  return true;
+}
+// Copies the effective legacy settings (including the key) into host storage and keeps them as a preset.
+async function importLegacyRelay(dirty) {
+  const en = uiLocale() === "en";
+  refreshLocalRelay();
+  if (!canImportLegacyRelay()) throw new Error("没有可导入的旧版中转站配置");
+  const confirm = en ? "Import" : "导入";
+  const extra = dirty ? (en ? " Unsaved form changes are discarded." : "表单里未保存的修改会丢弃。") : "";
+  if (await vscode.window.showWarningMessage((en ? "Copy the effective legacy settings, including the relay key, to private storage on this host? The old settings are not removed." :
+    "将当前生效的旧版配置（含密钥）复制到本机私有存储？旧配置不会删除。") + extra, { modal: true }, confirm) !== confirm) return false;
+  const prefs = relayLocal.patchPrefs(relayLocal.DEFAULTS, legacyRelayPrefs());
+  if (!prefs.baseUrl || !prefs.apiKey) throw new Error("没有可导入的旧版中转站配置");
+  refreshLocalRelay();
+  saveLocalRelay(localRelay?.revision ?? null, (s) => {
+    if (!s.legacy) throw new Error("没有可导入的旧版中转站配置");
+    return relayLocal.upsertPreset({ ...s, legacy: false, prefs }, prefs.baseUrl, prefs.apiKey);
+  });
+  return true;
 }
 
 function getMode() {
@@ -7122,8 +7151,40 @@ class ControlPanelProvider {
         await set("language", next);
         break;
       }
-      case "manageRelayPresets":
-        await manageRelayPresets();
+      // Inline preset dropdown in the relay form. The webview sends only the preset id; the key is resolved here.
+      case "applyRelayPreset": {
+        refreshLocalRelay();
+        const preset = typeof msg.id === "string" ? localRelay?.presets.find((p) => p.id === msg.id) : null;
+        if (!preset) throw new Error("该中转站预设已不存在");
+        if (msg.dirty === true) {
+          const en = uiLocale() === "en";
+          const confirm = en ? "Discard and switch" : "放弃并切换";
+          if (await vscode.window.showWarningMessage(en ? `Discard the unsaved relay form changes and switch to preset "${preset.name}"?` :
+            `放弃中转站表单里未保存的修改，并切换到预设「${preset.name}」？`, { modal: true }, confirm) !== confirm) break;
+        }
+        applyRelayPreset(preset.id, typeof msg.revision === "string" ? msg.revision : null);
+        this.post({ type: "relayPresetApplied", requestId: Number(msg.requestId) || 0 });
+        this.post({ type: "toast", message: "已切换到中转站预设" });
+        break;
+      }
+      case "renameRelayPreset":
+        if (await renameRelayPreset(typeof msg.id === "string" ? msg.id : null)) this.post({ type: "toast", message: "中转站预设已重命名" });
+        break;
+      case "resetActiveRelay":
+        if (await resetActiveRelay(msg.dirty === true)) {
+          this.post({ type: "relayPresetApplied", requestId: Number(msg.requestId) || 0 });
+          this.post({ type: "toast", message: "已清空当前中转站" });
+        }
+        break;
+      case "importLegacyRelay":
+        if (await importLegacyRelay(msg.dirty === true)) {
+          this.post({ type: "relayPresetApplied", requestId: Number(msg.requestId) || 0 });
+          this.post({ type: "toast", message: "已导入旧版中转站配置" });
+        }
+        break;
+      case "deleteRelayPreset":
+        deleteRelayPreset(typeof msg.id === "string" ? msg.id : null, typeof msg.revision === "string" ? msg.revision : null);
+        this.post({ type: "toast", message: "中转站预设已删除" });
         break;
       case "setRelay": {
         const patch = msg.patch && typeof msg.patch === "object" ? { ...msg.patch } : {};
@@ -7132,10 +7193,15 @@ class ControlPanelProvider {
           const previous = s.legacy ? { ...legacyRelayPrefs(), apiKey: "" } : s.prefs;
           const prefs = relayLocal.patchPrefs(previous, patch);
           if (s.legacy && !prefs.apiKey && legacyRelayPrefs().apiKey && prefs.baseUrl) {
-            throw new Error("Enter a new relay key or use Relay Presets to explicitly import the legacy settings.");
+            throw new Error("Enter a new relay key, or click Import legacy settings in the relay form to import them explicitly.");
           }
-          const selected = prefs.baseUrl === previous.baseUrl && prefs.apiKey === previous.apiKey ? s.selected : null;
-          return { ...s, legacy: false, prefs, selected };
+          const unchanged = prefs.baseUrl === previous.baseUrl && prefs.apiKey === previous.apiKey;
+          const next = { ...s, legacy: false, prefs, selected: unchanged ? s.selected : null };
+          // Auto-save the pair as a preset when this save changes the URL/key or a key was typed in. A save that
+          // only edits parameters re-links a matching preset but does not recreate a preset the user deleted.
+          if (!unchanged || Object.hasOwn(patch, "apiKey")) return relayLocal.upsertPreset(next, prefs.baseUrl, prefs.apiKey);
+          if (!next.selected) next.selected = relayLocal.findPreset(s.presets, prefs.baseUrl, prefs.apiKey)?.id ?? null;
+          return next;
         });
         this.post({ type: "relaySaved", requestId: msg.requestId });
         this.post({ type: "toast", message: "中转站配置已保存" });

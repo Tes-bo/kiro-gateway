@@ -118,4 +118,88 @@ function patchPrefs(previous, patch) {
   return next;
 }
 
-module.exports = { DEFAULTS, createStore, patchPrefs, relayUrl };
+// --- Presets ----------------------------------------------------------------
+// Every URL+key pair that is saved or applied as the active relay is kept as a preset. A preset is identified by
+// its normalized URL plus its exact (trimmed) key, so the same URL with another key is a separate preset.
+const PRESET_NAME_MAX = 80;
+
+function presetUrlKey(baseUrl) {
+  const text = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!text) return "";
+  try {
+    const u = new URL(text);
+    return (u.protocol + "//" + u.host + u.pathname).replace(/\/+$/, "");
+  } catch { return text; }
+}
+
+// A non-secret hint for the UI: scheme, host and path only (never user info, query, fragment or the key).
+function presetHint(baseUrl) {
+  try {
+    const u = new URL(String(baseUrl || "").trim());
+    if (!/^https?:$/.test(u.protocol)) return "";
+    return (u.protocol + "//" + u.host + u.pathname).replace(/\/+$/, "").slice(0, 200);
+  } catch { return ""; }
+}
+
+function uniquePresetName(base, presets, exceptId) {
+  const root = String(base || "").trim() || "Relay";
+  const taken = new Set(presets.filter((p) => p.id !== exceptId).map((p) => p.name));
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? "" : " (" + n + ")";
+    const name = root.slice(0, PRESET_NAME_MAX - suffix.length).trimEnd() + suffix;
+    if (!taken.has(name)) return name;
+  }
+}
+
+function defaultPresetName(baseUrl, presets) {
+  let host = "";
+  try { host = new URL(String(baseUrl || "").trim()).host; } catch {}
+  return uniquePresetName(host, presets);
+}
+
+function findPreset(presets, baseUrl, apiKey) {
+  const url = presetUrlKey(baseUrl);
+  const key = String(apiKey || "").trim();
+  if (!url || !key) return null;
+  return (presets || []).find((p) => presetUrlKey(p.baseUrl) === url && String(p.apiKey || "").trim() === key) || null;
+}
+
+// Returns state with the URL+key pair stored as a preset and marked selected. An existing match is reused (and
+// renamed only when an explicit name is given). Without both a URL and a key, state is returned unchanged.
+function upsertPreset(state, baseUrl, apiKey, name) {
+  const url = String(baseUrl || "").trim();
+  const key = String(apiKey || "").trim();
+  if (!url || !key) return state;
+  const presets = Array.isArray(state.presets) ? state.presets : [];
+  const wanted = String(name || "").trim();
+  const found = findPreset(presets, url, key);
+  if (found) {
+    const renamed = wanted && wanted !== found.name ?
+      presets.map((p) => p.id === found.id ? { ...p, name: uniquePresetName(wanted, presets, p.id) } : p) : presets;
+    return { ...state, presets: renamed, selected: found.id };
+  }
+  const preset = { id: randomUUID(), name: wanted ? uniquePresetName(wanted, presets) : defaultPresetName(url, presets),
+    baseUrl: url, apiKey: key };
+  return { ...state, presets: [...presets, preset], selected: preset.id };
+}
+
+// One-time migration: keep the active host URL+key as a preset if no preset holds it. Older overwritten pairs
+// were never stored and cannot be recovered. The flag makes it run once, so a later delete is not undone.
+function backfillPresets(state) {
+  let next = { ...state, presetsBackfilled: true };
+  if (!state.legacy && state.prefs && state.prefs.baseUrl && state.prefs.apiKey &&
+      !findPreset(state.presets, state.prefs.baseUrl, state.prefs.apiKey)) {
+    next = upsertPreset(next, state.prefs.baseUrl, state.prefs.apiKey);
+  }
+  return next;
+}
+
+// What the webview may see: never baseUrl with secrets, never apiKey.
+function publicPresets(state) {
+  if (!state || !Array.isArray(state.presets)) return [];
+  return state.presets.map((p) => ({ id: String(p.id), name: String(p.name || ""), hint: presetHint(p.baseUrl),
+    active: !state.legacy && p.id === state.selected }));
+}
+
+module.exports = { DEFAULTS, createStore, patchPrefs, relayUrl, PRESET_NAME_MAX, presetUrlKey, presetHint,
+  defaultPresetName, findPreset, upsertPreset, backfillPresets, publicPresets };
