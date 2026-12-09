@@ -1,4 +1,6 @@
 # Changelog
+## 2.0.15 — 2026-12-09
+Relays addressed by IP (for example `https://143.203.53.143:3000`) no longer fail with `Hostname/IP does not match certificate's altnames: Cert does not contain a DNS name`. When Kiro's proxy support tunnels the request through the system proxy, it drops the hostname for IP targets, and Node checked the certificate against `localhost`. Gateway now always checks the certificate against the relay's own host; verification stays on. A certificate name mismatch is logged with the checked name and the certificate's CN and SAN, and is not retried.
 ## 2.0.14 — 2026-12-08
 Relay presets save themselves. Every relay URL and key you save or apply is kept as a preset on this host (the same URL with another key is a separate preset), and the active pair is added once on upgrade. The relay form has a preset dropdown to switch, rename or delete presets; deleting a preset does not change the running relay. A 清空 button clears the active relay and keeps the presets, and an 导入旧版配置 button appears only while legacy settings can be imported. The 中转站预设 button and its quick pick are gone. The panel receives preset names and URL hints only, never keys.
 ## 2.0.13 — 2026-12-07

@@ -13,6 +13,7 @@
 
 const http = require("http");
 const https = require("https");
+const tls = require("tls");
 const { StringDecoder } = require("string_decoder");
 
 // --- Host injection ---------------------------------------------------------------
@@ -151,6 +152,14 @@ const UPSTREAM_TIMEOUT_MS = 30 * 60 * 1000; // Generation requests can take a lo
 const PROBE_TIMEOUT_MS = 15 * 1000;         // Small requests such as the model list / usage
 const RELAY_TLS_RETRY_MAX = 3;
 const RELAY_TLS_FAIL_RE = /before secure tls/i;
+const RELAY_CERT_NAME_CODE = "ERR_TLS_CERT_ALTNAME_INVALID";
+// Subject CN and SAN entries of a peer certificate, for logs only. Contains no keys or tokens.
+function certSummary(cert) {
+  if (!cert) return "（无证书信息）";
+  const cn = cert.subject && cert.subject.CN ? cert.subject.CN : "无";
+  const san = String(cert.subjectaltname || "").replace(/IP Address:/g, "IP:").slice(0, 200) || "无";
+  return "CN=" + cn + "，SAN=" + san;
+}
 const RELAY_AGENT_OPTS = {
   keepAlive: true,
   keepAliveMsecs: 30000,
@@ -203,6 +212,10 @@ function requestUpstream(method, urlStr, headers, body, timeoutMs = UPSTREAM_TIM
         timeout: timeoutMs,
         family: 4,
         agent,
+        // Kiro's proxy support can take over this request and tunnel it through the system proxy. For an IP
+        // relay it then drops the hostname, and Node checks the certificate against "localhost", which fails
+        // with "Cert does not contain a DNS name". Always check against the relay's real host. Still a full check.
+        ...(lib === https ? { checkServerIdentity: (_h, cert) => tls.checkServerIdentity(url.hostname.replace(/^\[|\]$/g, ""), cert) } : {}),
       },
       (res) => resolve({ statusCode: res.statusCode || 0, headers: res.headers, body: res })
     );
@@ -211,6 +224,10 @@ function requestUpstream(method, urlStr, headers, body, timeoutMs = UPSTREAM_TIM
     // post-handshake disconnects are not resent.
     const fail = (e) => {
       const msg = e && e.message ? e.message : String(e || "");
+      // Certificate name mismatch is not retried: a wrong certificate does not fix itself. Log which name Node
+      // checked and what the certificate lists, so a failing relay can be diagnosed from the log. Nothing secret.
+      const nameMismatch = !!e && e.code === RELAY_CERT_NAME_CODE;
+      if (nameMismatch) log("中转站证书名不匹配：校验的主机名=" + (e.host || "?") + "，证书 " + certSummary(e.cert));
       if (n < RELAY_TLS_RETRY_MAX && RELAY_TLS_FAIL_RE.test(msg)) {
         destroyFreeSockets(agent);
         const waitMs = 1000 * (n + 1);
