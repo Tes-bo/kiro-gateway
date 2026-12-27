@@ -314,8 +314,34 @@ async function setApiKeys(list) {
   pruneKeyStats(clean);
   // Also record when a new key was added, and drop the entry for a deleted key (the panel shows "added on").
   await syncKeyAddedAt(clean);
+  await pruneKeyLabels(clean);
   await pruneJsonCreds(clean);
   return clean;
+}
+// User-given names for keys, by fingerprint (no plaintext), like keyAddedAt. Empty means no name.
+const KEY_LABEL_MAX = 40;
+function keyLabelsAll() {
+  const m = pref("keyLabels", {});
+  return m && typeof m === "object" ? m : {};
+}
+function keyLabel(key) {
+  const fp = keyFingerprint(key);
+  return fp ? String(keyLabelsAll()[fp] || "") : "";
+}
+async function setKeyLabel(key, name) {
+  const fp = keyFingerprint(key);
+  if (!fp) return;
+  const next = { ...keyLabelsAll() };
+  const v = String(name || "").trim().slice(0, KEY_LABEL_MAX);
+  if (v) next[fp] = v; else delete next[fp];
+  await setPref("keyLabels", next);
+}
+async function pruneKeyLabels(keys) {
+  const all = keyLabelsAll();
+  const alive = new Set(keys.map(keyFingerprint).filter(Boolean));
+  const next = {};
+  for (const [fp, v] of Object.entries(all)) if (alive.has(fp)) next[fp] = v;
+  if (Object.keys(next).length !== Object.keys(all).length) await setPref("keyLabels", next);
 }
 // When each key was added. Stored in globalState by fingerprint (no plaintext). The key list itself is
 // a string array in config and cannot carry this kind of metadata.
@@ -628,8 +654,8 @@ function publicRelayState() {
   if (snapshot.models.error) snapshot.models.error = "Relay model request failed.";
   return { ...prefs, ...snapshot, hasKey: !!apiKey, revision: localRelay?.revision ?? null, epoch: relayEpoch,
     canImportLegacy: canImportLegacyRelay(),
-    // id, name, a URL hint without user info/query/fragment, and the active flag. Never the key.
-    presets: relayStorageFailed ? [] : relayLocal.publicPresets(localRelay) };
+    // Saved keys grouped by relay site: names, URL hint, key label, last 4 key chars and API format. Never the key.
+    sites: relayStorageFailed ? [] : relayLocal.publicSites(localRelay) };
 }
 
 // Used by the relay form's preset dropdown. Ids are checked against the store inside the
@@ -653,30 +679,83 @@ function deleteRelayPreset(id, revision) {
   });
 }
 
+// --- Relay sites and keys (panel manager) ------------------------------------------------------------------
+// Keys are grouped by normalized URL into sites. Every id coming from the webview is re-checked inside the locked,
+// revision-checked write; keys never leave the extension host (the panel only sees a label and the last 4 chars).
+function relayRevision(msg) {
+  return typeof msg?.revision === "string" ? msg.revision : (localRelay?.revision ?? null);
+}
+function hasRelaySite(s, siteId) {
+  return typeof siteId === "string" && s.presets.some((p) => relayLocal.presetUrlKey(p.baseUrl) === siteId);
+}
+function renameRelaySite(siteId, name, revision) {
+  saveLocalRelay(revision, (s) => {
+    if (!hasRelaySite(s, siteId)) throw new Error("该中转站已不存在");
+    return relayLocal.setSiteName(s, siteId, name);
+  });
+}
+function deleteRelaySite(siteId, revision) {
+  saveLocalRelay(revision, (s) => {
+    if (!hasRelaySite(s, siteId)) throw new Error("该中转站已不存在");
+    return relayLocal.removeSite(s, siteId);
+  });
+}
+function updateRelayKey(id, patch, revision) {
+  const clean = {};
+  if (patch && Object.hasOwn(patch, "name")) clean.name = String(patch.name ?? "");
+  if (patch && Object.hasOwn(patch, "api")) clean.api = String(patch.api ?? "");
+  saveLocalRelay(revision, (s) => relayLocal.updateKey(s, typeof id === "string" ? id : "", clean));
+}
+// Adds a key to an existing site (siteId), or creates a new site from baseUrl. With apply, the key also becomes the
+// active relay key, keeping the current parameters (max tokens, thinking, ...).
+function addRelayKey(msg) {
+  let addedId = null;
+  saveLocalRelay(relayRevision(msg), (s) => {
+    let next;
+    if (typeof msg.siteId === "string" && msg.siteId) {
+      if (!hasRelaySite(s, msg.siteId)) throw new Error("该中转站已不存在");
+      const r = relayLocal.addSiteKey(s, msg.siteId, msg.apiKey, msg.label);
+      next = r.state;
+      addedId = r.id;
+    } else {
+      const url = relayLocal.relayUrl(msg.baseUrl);
+      if (!url) throw new Error("请填写中转站地址");
+      const r = relayLocal.addKeyAt(s, url, msg.apiKey, msg.label);
+      next = r.state;
+      addedId = r.id;
+      if (String(msg.siteName || "").trim()) next = relayLocal.setSiteName(next, relayLocal.presetUrlKey(url), msg.siteName);
+    }
+    if (!msg.apply) return next;
+    const preset = next.presets.find((p) => p.id === addedId);
+    const previous = next.legacy ? legacyRelayPrefs() : next.prefs;
+    return { ...next, legacy: false, selected: addedId,
+      prefs: relayLocal.patchPrefs(previous, { baseUrl: preset.baseUrl, apiKey: preset.apiKey }) };
+  });
+  return addedId;
+}
+// relay.js asks for the active key's API format before each generate request. In memory only, no disk read.
+function relayKeyApi() {
+  const p = relayStorageFailed ? null : relayLocal.activePreset(localRelay);
+  return p ? { api: p.api || "", learned: p.learnedApi === "chat" ? "chat" : "" } : {};
+}
+// Persists an auto-detected format on the active key. Best effort: a lost race only costs one more probe later.
+function rememberRelayKeyApi(fmt) {
+  try {
+    const p = relayStorageFailed ? null : relayLocal.activePreset(localRelay);
+    if (!p) return;
+    const learned = fmt === "chat" ? "chat" : "";
+    if ((p.learnedApi === "chat" ? "chat" : "") === learned) return;
+    saveLocalRelay(localRelay.revision, (s) => s.presets.some((x) => x.id === p.id) ?
+      relayLocal.updateKey(s, p.id, { learnedApi: learned }) : s);
+    log(learned ? "[中转站] 已记住：这个 Key 走 /v1/chat/completions" : "[中转站] 已清除这个 Key 记住的接口格式，下次重新识别");
+  } catch (e) { log("remember relay API format failed: " + (e?.message || e)); }
+}
 // Legacy (pre-host-storage) relay settings can be imported only while this host has not saved its own relay yet,
 // and only when they hold both a URL and a key.
 function canImportLegacyRelay() {
   if (relayStorageFailed || (localRelay && !localRelay.legacy)) return false;
   const legacy = legacyRelayPrefs();
   return !!(String(legacy.baseUrl || "").trim() && String(legacy.apiKey || "").trim());
-}
-async function renameRelayPreset(id) {
-  refreshLocalRelay();
-  const preset = typeof id === "string" ? localRelay?.presets.find((p) => p.id === id) : null;
-  if (!preset) throw new Error("该中转站预设已不存在");
-  const en = uiLocale() === "en";
-  const taken = (s, name) => s.presets.some((p) => p.id !== preset.id && p.name === name);
-  const name = (await vscode.window.showInputBox({ prompt: en ? "Preset name" : "预设名称", value: preset.name,
-    validateInput: (v) => !v.trim() || v.trim().length > relayLocal.PRESET_NAME_MAX ? (en ? "Enter 1–80 characters" : "请输入 1–80 个字符") :
-      taken(localRelay, v.trim()) ? (en ? "Name already exists" : "名称已存在") : undefined }))?.trim();
-  if (!name || name === preset.name) return false;
-  refreshLocalRelay();
-  saveLocalRelay(localRelay?.revision ?? null, (s) => {
-    if (!s.presets.some((p) => p.id === preset.id)) throw new Error("该中转站预设已不存在");
-    if (taken(s, name)) throw new Error(en ? "Name already exists" : "名称已存在");
-    return { ...s, presets: s.presets.map((p) => p.id === preset.id ? { ...p, name } : p) };
-  });
-  return true;
 }
 // Clears the active URL, key and parameters on this host. Saved presets are kept.
 async function resetActiveRelay(dirty) {
@@ -5740,6 +5819,8 @@ async function deleteKeyAutomatic(key, reason) {
   if (idx < 0) return { deleted: false, activeAffected: false };
   const removingActive = getActiveApiKey() === key;
   list.splice(idx, 1);
+  // Keep a copy first, so an automatic delete can be undone from the panel (Settings → 废号自动清理).
+  try { await noteAutoDeleted(key, reason); } catch {}
   // Record "this one was just deleted": the pool (especially a shared carpool-style pool) is likely to hand the same one back down immediately,
   // and accepting it only repeats import → hit the wall → mark dead → delete, wasting round trips.
   rememberDeadKey(key);
@@ -5773,6 +5854,44 @@ async function deleteKeyAutomatic(key, reason) {
   return { deleted: true, activeAffected: removingActive };
 }
 
+// Undo for automatic cleanup. Each entry keeps the key itself (it was in the plain key list a moment ago anyway), its
+// name, and for a JSON key its credentials, which pruneJsonCreds drops with the key. Stored in this host's globalState only.
+const AUTO_DELETED_MAX = 50;
+function autoDeletedAll() {
+  const a = pref("autoDeletedKeys", []);
+  return Array.isArray(a) ? a.filter((x) => x && typeof x.key === "string" && x.key) : [];
+}
+async function noteAutoDeleted(key, reason) {
+  const entry = { key, reason: String(reason || "").slice(0, 200), label: keyLabel(key), masked: maskKeyLong(key),
+    cred: isJsonKey(key) ? getJsonCred(key) || null : null, at: Date.now() };
+  const rest = autoDeletedAll().filter((x) => x.key !== key);
+  await setPref("autoDeletedKeys", [entry, ...rest].slice(0, AUTO_DELETED_MAX));
+}
+function autoDeletedPublic() {
+  return autoDeletedAll().map((x) => ({ id: keyFingerprint(x.key), masked: String(x.masked || ""),
+    reason: String(x.reason || ""), label: String(x.label || ""), at: Number(x.at) || 0 }));
+}
+// ids: fingerprints from autoDeletedPublic, or null for all. Returns how many came back.
+async function restoreAutoDeleted(ids) {
+  const want = Array.isArray(ids) ? new Set(ids.map(String)) : null;
+  const all = autoDeletedAll();
+  const pick = all.filter((x) => !want || want.has(keyFingerprint(x.key)));
+  if (!pick.length) return 0;
+  const list = getApiKeys();
+  const creds = { ...jsonCredsAll() };
+  let n = 0;
+  for (const x of pick) {
+    if (isJsonKey(x.key)) { if (!x.cred) continue; creds[x.key] = x.cred; }
+    _deadKeyAt.delete(x.key);
+    if (!list.includes(x.key)) { list.push(x.key); n++; }
+  }
+  await setJsonCredsAll(creds);
+  await setApiKeys(list);
+  for (const x of pick) if (x.label && list.includes(x.key)) await setKeyLabel(x.key, x.label);
+  const back = new Set(pick.map((x) => x.key));
+  await setPref("autoDeletedKeys", all.filter((x) => !back.has(x.key)));
+  return n;
+}
 const LIVENESS_CONCURRENCY = 4;
 const DEAD_KIND_LABEL = {
   suspended: "账号已被禁用",
@@ -6920,6 +7039,19 @@ class ControlPanelProvider {
     }
     try { this.view.webview.postMessage(m); } catch {}
   }
+  async runKeyTest(i, key) {
+    this.post({ type: "testing", index: i });
+    try {
+      const r = await testKey(key);
+      // A passed test is also one real probe, and it is used to refresh account state.
+      noteAccountHealth(key, true, { used: r.used, total: r.total });
+      this.post({ type: "testResult", index: i, ok: true, result: r });
+    } catch (e) {
+      // Pass the error object, not a string: the status code is on the object, and the judgment depends on it.
+      noteAccountHealth(key, false, null, e);
+      this.post({ type: "testResult", index: i, ok: false, message: e?.message || String(e) });
+    }
+  }
   pushState() {
     const rh = registryHealth();
     const keys = getApiKeys();
@@ -6936,7 +7068,10 @@ class ControlPanelProvider {
         kind: isJsonKey(k) ? "json" : "apikey",
         addedAt: keyAddedAt(k),
         region: regionForKey(k),
+        label: keyLabel(k),
       })),
+      // Keys removed by automatic cleanup, newest first, so the panel can put them back. Masked only.
+      autoDeleted: autoDeletedPublic(),
       keyCount: keys.length,
       activeIndex: active ? keys.indexOf(active) : -1,
       region: getRegion(),
@@ -7167,9 +7302,6 @@ class ControlPanelProvider {
         this.post({ type: "toast", message: "已切换到中转站预设" });
         break;
       }
-      case "renameRelayPreset":
-        if (await renameRelayPreset(typeof msg.id === "string" ? msg.id : null)) this.post({ type: "toast", message: "中转站预设已重命名" });
-        break;
       case "resetActiveRelay":
         if (await resetActiveRelay(msg.dirty === true)) {
           this.post({ type: "relayPresetApplied", requestId: Number(msg.requestId) || 0 });
@@ -7186,6 +7318,35 @@ class ControlPanelProvider {
         deleteRelayPreset(typeof msg.id === "string" ? msg.id : null, typeof msg.revision === "string" ? msg.revision : null);
         this.post({ type: "toast", message: "中转站预设已删除" });
         break;
+      // Site / key manager in the relay form. The webview confirms deletes itself and sends ids only.
+      case "renameRelaySite":
+        renameRelaySite(typeof msg.id === "string" ? msg.id : null, String(msg.name ?? ""), relayRevision(msg));
+        this.post({ type: "toast", message: "中转站名称已保存" });
+        break;
+      case "deleteRelaySite":
+        deleteRelaySite(typeof msg.id === "string" ? msg.id : null, relayRevision(msg));
+        this.post({ type: "toast", message: "中转站已删除" });
+        break;
+      case "updateRelayKey":
+        updateRelayKey(typeof msg.id === "string" ? msg.id : null, msg.patch && typeof msg.patch === "object" ? msg.patch : {},
+          relayRevision(msg));
+        this.post({ type: "toast", message: "Key 设置已保存" });
+        break;
+      case "addRelayKey": {
+        const apply = msg.apply === true;
+        if (apply && msg.dirty === true) {
+          const en = uiLocale() === "en";
+          const confirm = en ? "Discard and switch" : "放弃并切换";
+          if (await vscode.window.showWarningMessage(en ? "Discard the unsaved relay form changes and switch to the new key?" :
+            "放弃中转站表单里未保存的修改，并切换到新加的 Key？", { modal: true }, confirm) !== confirm) break;
+        }
+        addRelayKey({ siteId: msg.siteId, baseUrl: msg.baseUrl, siteName: msg.siteName, apiKey: msg.apiKey, label: msg.label,
+          apply, revision: msg.revision });
+        this.post({ type: "relayKeyAdded", requestId: Number(msg.requestId) || 0 });
+        if (apply) this.post({ type: "relayPresetApplied", requestId: Number(msg.requestId) || 0 });
+        this.post({ type: "toast", message: apply ? "已添加并切换到这个 Key" : "Key 已添加" });
+        break;
+      }
       case "setRelay": {
         const patch = msg.patch && typeof msg.patch === "object" ? { ...msg.patch } : {};
         if (!String(patch.apiKey || "").trim()) delete patch.apiKey;
@@ -7497,21 +7658,42 @@ class ControlPanelProvider {
       case "test": {
         const i = Number(msg.index);
         const keys = getApiKeys();
-        const key = i >= 0 && i < keys.length ? keys[i] : getApiKey();
-        this.post({ type: "testing", index: i });
-        try {
-          const r = await testKey(key);
-          // A passed test is also one real probe, and it is used to refresh account state.
-          noteAccountHealth(key, true, { used: r.used, total: r.total });
-          this.post({ type: "testResult", index: i, ok: true, result: r });
-        } catch (e) {
-          const msg = e?.message || String(e);
-          // Pass the error object, not a string: the status code is on the object, and the judgment depends on it.
-          noteAccountHealth(key, false, null, e);
-          this.post({ type: "testResult", index: i, ok: false, message: msg });
+        await this.runKeyTest(i, i >= 0 && i < keys.length ? keys[i] : getApiKey());
+        break;
+      }
+      case "testKeys": {
+        // Batch test from the key list: a few at a time, each result posted as it lands (same messages as a single test).
+        const keys = getApiKeys();
+        const todo = [...new Set((Array.isArray(msg.indices) ? msg.indices : []).map(Number))]
+          .filter((i) => Number.isInteger(i) && i >= 0 && i < keys.length);
+        let next = 0;
+        const worker = async () => { while (next < todo.length) { const i = todo[next++]; await this.runKeyTest(i, keys[i]); } };
+        await Promise.all(Array.from({ length: Math.min(3, todo.length) }, worker));
+        this.pushStats();
+        if (todo.length) this.post({ type: "toast", message: "已测试 " + todo.length + " 个密钥" });
+        break;
+      }
+      case "renameKey": {
+        const list = getApiKeys();
+        const i = Number(msg.index);
+        if (i >= 0 && i < list.length) {
+          await setKeyLabel(list[i], String(msg.name ?? ""));
+          this.pushState();
+          this.post({ type: "toast", message: String(msg.name ?? "").trim() ? "密钥名称已保存" : "已清除密钥名称" });
         }
         break;
       }
+      case "restoreAutoDeleted": {
+        const n = await restoreAutoDeleted(Array.isArray(msg.ids) ? msg.ids : null);
+        await applyState({ silent: true });
+        this.pushState();
+        this.post({ type: "toast", message: n ? "已恢复 " + n + " 个密钥" : "没有可恢复的密钥" });
+        break;
+      }
+      case "clearAutoDeleted":
+        await setPref("autoDeletedKeys", []);
+        this.pushState();
+        break;
       case "setHideApiKey":
         await setHideApiKeyPref(msg.value);
         this.pushState();
@@ -7964,6 +8146,8 @@ async function activate(context) {
     healthMarker: HEALTH_MARKER,
     markProxyHit,
     applyPromptPrefs,
+    relayApi: relayKeyApi,
+    rememberRelayApi: rememberRelayKeyApi,
     stats: {
       requestStarted: statsRequestStarted,
       addOutBytes: statsAddOutBytes,

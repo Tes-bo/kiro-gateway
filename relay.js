@@ -15,6 +15,8 @@ const http = require("http");
 const https = require("https");
 const tls = require("tls");
 const { StringDecoder } = require("string_decoder");
+const { createHash } = require("crypto");
+const { endpointDenied, messagesDispatchDenied, anthropicToOpenAI, OpenAIToAnthropicStream } = require("./relay-openai");
 
 // --- Host injection ---------------------------------------------------------------
 // extension.js calls init() during activate to hand these capabilities in. An empty implementation is the fallback,
@@ -32,6 +34,10 @@ let host = {
   },
   // Fixed prefix/suffix prompts: relay mode reuses that same config from the panel.
   applyPromptPrefs: (buf) => ({ buf, applied: "" }),
+  // API format of the active relay key: { api: ""|"messages"|"chat" (user choice), learned: ""|"chat" (auto-detected) }.
+  relayApi: () => ({}),
+  // Persist the auto-detected format on the active key, so a reload does not pay the rejected probe again.
+  rememberRelayApi: () => {},
 };
 
 function init(impl) {
@@ -332,6 +338,27 @@ let _modelCache = [];
 let _modelCacheAt = 0;
 let _modelAuthStyle = "";  // Auth style that succeeded last time; prefer it next time
 let _modelLastError = "";
+// Relay keys whose group refuses /v1/messages: use /v1/chat/completions directly on subsequent requests.
+// Keyed by a hash of base URL + key (two keys on one relay can sit in different groups). The learned format
+// is also persisted on the key's saved entry through host.rememberRelayApi, so this set is only the fast path.
+let _chatCompletionsOnly = new Set();
+function relayFormatKey() {
+  return createHash("sha256").update(baseUrlRaw() + "\n" + relayApiKey()).digest("hex").slice(0, 24);
+}
+function relayApiChoice() {
+  try {
+    const f = host.relayApi() || {};
+    return { api: f.api === "chat" || f.api === "messages" ? f.api : "", learned: f.learned === "chat" ? "chat" : "" };
+  } catch { return { api: "", learned: "" }; }
+}
+// Which endpoint the next generate request goes to. Forced choices win; "auto" uses what was learned.
+function relayUsesChat(choice = relayApiChoice()) {
+  if (choice.api) return choice.api === "chat";
+  return choice.learned === "chat" || _chatCompletionsOnly.has(relayFormatKey());
+}
+function rememberRelayApi(fmt) {
+  try { host.rememberRelayApi(fmt); } catch {}
+}
 
 function parseContextWindow(m) {
   const raw = m.context_window ?? m.context_length ?? m.max_input_tokens
@@ -340,6 +367,25 @@ function parseContextWindow(m) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+// A 401/403 is not always an auth-style problem. A relay that knows the key but refuses it for account reasons
+// (no balance, quota used up, key disabled or expired, group or model not allowed) says so in the body. Trying the
+// other auth style cannot fix that, and calling it "认证被拒" sends the user the wrong way. Returns a short Chinese reason,
+// or "" when the body looks like a plain auth failure.
+function accountRefusal(status, text) {
+  if (status !== 401 && status !== 403 && status !== 402 && status !== 429) return "";
+  const t = String(text || "");
+  if (/INSUFFICIENT_BALANCE|insufficient[_ ]?(balance|funds|credit)|余额不足|余额已用尽|欠费|balance (is )?(too low|not enough)/i.test(t)) return "账户余额不足";
+  if (/insufficient[_ ]?quota|quota[_ ]?(exceeded|exhausted|not enough)|额度不足|额度已用尽|额度已耗尽|用量已达上限|超出额度/i.test(t)) return "额度已用完";
+  if (/(key|token|令牌|密钥).{0,20}(expired|已过期|过期)|expired.{0,10}(key|token)/i.test(t)) return "Key 已过期";
+  if (/(key|token|account|令牌|密钥|账号|账户|用户).{0,20}(disabled|banned|suspended|已禁用|已被禁用|封禁|已冻结)/i.test(t)) return "Key 或账户已被停用";
+  if (/does not allow|not allowed|无权使用|不允许使用|分组.{0,10}(不支持|无权)|model.{0,30}(not available|unavailable)/i.test(t)) return "分组或模型不允许";
+  return "";
+}
+function refusalText(status, text, style) {
+  const why = accountRefusal(status, text);
+  if (why) return "HTTP " + status + "（" + why + "，不是认证方式的问题）: " + String(text || "").slice(0, 200);
+  return "HTTP " + status + "（认证" + (style ? "方式 " + style + " " : "") + "被拒）";
+}
 // Relay auth headers come in two styles: Anthropic's native x-api-key, and OpenAI-style
 // Authorization: Bearer. Try both; whichever succeeds is the one we keep.
 function buildModelHeaders(style, apiKey) {
@@ -397,8 +443,13 @@ async function fetchRelayModels(force = false) {
       const text = await readBody(res.body);
       if (generation !== _relayGeneration) return [];
       // 401/403 means this auth style is the wrong fit; try the other one, and do not treat it as a hard error.
+      if (accountRefusal(res.statusCode, text)) {
+        // The key was understood and refused for account reasons; the other auth style would get the same answer.
+        lastErr = refusalText(res.statusCode, text);
+        break;
+      }
       if (res.statusCode === 401 || res.statusCode === 403) {
-        lastErr = "HTTP " + res.statusCode + "（认证方式 " + style + " 被拒）";
+        lastErr = refusalText(res.statusCode, text, style);
         continue;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -1142,6 +1193,32 @@ class AnthropicStreamConverter {
   }
 }
 
+// Chat Completions fallback: OpenAI SSE -> Anthropic stream events (relay-openai.js) -> the same Kiro converter
+// the Messages path uses, so text, reasoning, tool calls, stop reasons and token usage behave identically.
+class OpenAIKiroConverter {
+  constructor(conversationId, modelId) {
+    this.modelId = modelId;
+    this.oa = new OpenAIToAnthropicStream(conversationId, modelId);
+    this.an = new AnthropicStreamConverter(conversationId, modelId);
+  }
+  feed(events) {
+    const out = [];
+    for (const ev of events) {
+      // OpenAI reports usage only at the end, so the context circle is drawn from it before the stop frame.
+      if (ev.type === "message_delta" && ev.usage) {
+        const total = (ev.usage.input_tokens || 0) + (ev.usage.cache_read_input_tokens || 0);
+        if (total) out.push(...this.an.emitContextPct(contextUsagePercent(total, this.modelId)));
+      }
+      out.push(...this.an.handleEvent(ev));
+    }
+    return out;
+  }
+  processLine(line) { return this.feed(this.oa.processLine(line)); }
+  drain() { return this.feed(this.oa.finish()); }
+  flush() { return this.an.flush(); }
+  finish() { return this.an.finish(); }
+}
+
 // ---------------------------------------------------------------------------
 // Intent-classification intercept
 //
@@ -1495,9 +1572,37 @@ async function handleGenerate(req, res, bodyBuf) {
   log("-> [中转站/KRS] " + upstreamModel + " (kiro=" + kiroModel
     + (effort ? ", 档位=" + effort : "") + ") conv=" + convId);
 
+  // Endpoint choice per key: "auto" tries /v1/messages first and, when the key's group refuses it, switches to
+  // /v1/chat/completions and remembers that (in memory and on the saved key), so only the first request pays
+  // one rejected call. A forced choice in the key's settings skips the probe entirely.
+  const apiChoice = relayApiChoice();
+  const formatKey = relayFormatKey();
+  let useChat = relayUsesChat(apiChoice);
+  const canFallback = apiChoice.api === "";
+  const chatHeaders = { ...headers };
+  delete chatHeaders["anthropic-version"];
+  delete chatHeaders["x-api-key"];
+  const sendChat = () => requestUpstream("POST", resolveApiUrl("/chat/completions"), chatHeaders,
+    JSON.stringify(anthropicToOpenAI(anthropicBody)));
+  if (useChat) log("-> [中转站/KRS] 使用 /v1/chat/completions（" + (apiChoice.api ? "手动指定" : "已自动识别") + "）");
+
   let upstream;
+  let errText = null;
   try {
-    upstream = await requestUpstream("POST", targetUrl, headers, payload);
+    upstream = useChat ? await sendChat() : await requestUpstream("POST", targetUrl, headers, payload);
+    if (!useChat && canFallback && (upstream.statusCode < 200 || upstream.statusCode >= 300)) {
+      errText = await readBody(upstream.body);
+      if (messagesDispatchDenied(upstream.statusCode, errText)) {
+        log("→ [中转站/KRS] 上游不允许 /v1/messages（HTTP " + upstream.statusCode + "），改走 /v1/chat/completions");
+        useChat = true;
+        errText = null;
+        upstream = await sendChat();
+        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
+          _chatCompletionsOnly.add(formatKey);
+          if (apiChoice.learned !== "chat") rememberRelayApi("chat");
+        }
+      }
+    }
   } catch (e) {
     const msg = e?.message || String(e);
     log("!! [中转站/KRS] 连接失败: " + msg);
@@ -1515,14 +1620,22 @@ async function handleGenerate(req, res, bodyBuf) {
   }
 
   if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
-    const errText = await readBody(upstream.body);
+    if (errText === null) errText = await readBody(upstream.body);
+    // A key auto-detected as OpenAI-only that now has /v1/chat/completions refused too goes back to probing
+    // /v1/messages next turn. Transient errors (429/5xx) keep the learned format.
+    if (useChat && canFallback && endpointDenied(upstream.statusCode, errText)) {
+      _chatCompletionsOnly.delete(formatKey);
+      if (apiChoice.learned === "chat") rememberRelayApi("");
+    }
     log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + errText.slice(0, 300));
     endOnce(false);
     beginEventStream(res);
     writeEvent(res, { messageMetadataEvent: { conversationId: convId } });
     writeEvent(res, {
       assistantResponseEvent: {
-        content: "❌ 上游返回 " + upstream.statusCode + "：\n\n" + errText.slice(0, 800),
+        content: "❌ 上游返回 " + upstream.statusCode +
+          (accountRefusal(upstream.statusCode, errText) ? "（" + accountRefusal(upstream.statusCode, errText) + "，不是认证方式的问题，请到中转站充值或换 Key）" : "") +
+          "：\n\n" + errText.slice(0, 800),
         modelId: upstreamModel,
       },
     });
@@ -1533,13 +1646,13 @@ async function handleGenerate(req, res, bodyBuf) {
   }
 
   beginEventStream(res);
-  await pumpStream(res, upstream.body, convId, upstreamModel, endOnce);
+  await pumpStream(res, upstream.body, convId, upstreamModel, endOnce, useChat);
 }
 
 // Read the upstream SSE, translate, and write as it arrives. Nothing is written to disk and the whole body is never buffered, so the user sees character-by-character output.
-function pumpStream(res, body, convId, modelId, endOnce) {
+function pumpStream(res, body, convId, modelId, endOnce, isOpenAI = false) {
   return new Promise((resolve) => {
-    const converter = new AnthropicStreamConverter(convId, modelId);
+    const converter = isOpenAI ? new OpenAIKiroConverter(convId, modelId) : new AnthropicStreamConverter(convId, modelId);
     const decoder = new StringDecoder("utf8");
     let buffer = "";
     let clientClosed = false;
@@ -1557,6 +1670,8 @@ function pumpStream(res, body, convId, modelId, endOnce) {
       res.removeListener("close", onClientClose);
       try {
         if (!clientClosed && !res.writableEnded) {
+          // OpenAI streams may end without [DONE]; on a clean end close blocks and send the collected tool calls.
+          if (clean && converter.drain) for (const ev of converter.drain()) emit(ev);
           for (const ev of converter.flush()) emit(ev);
           // A dropped socket or a click on Stop must not look like a normal end_turn.
           if (clean) {
@@ -1585,7 +1700,8 @@ function pumpStream(res, body, convId, modelId, endOnce) {
         const line = buffer.slice(0, idx).replace(/\r$/, "");
         buffer = buffer.slice(idx + 1);
         if (!line) continue;
-        for (const ev of converter.processLine(line)) {
+        const events = converter.processLine(line);
+        for (const ev of events) {
           if (clientClosed) return;
           emit(ev);
         }
@@ -1943,8 +2059,11 @@ async function testRelayConnection() {
       const text = await readBody(res.body);
       if (generation !== _relayGeneration) return { ok: false };
       const ms = Date.now() - started;
+      if (accountRefusal(res.statusCode, text)) {
+        return { ok: false, status: res.statusCode, ms, auth: style, message: refusalText(res.statusCode, text) };
+      }
       if (res.statusCode === 401 || res.statusCode === 403) {
-        lastErr = "HTTP " + res.statusCode + "（认证被拒）";
+        lastErr = refusalText(res.statusCode, text);
         continue;
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -1984,7 +2103,8 @@ function relaySnapshot() {
   return {
     configured: relayConfigured(),
     baseUrl: baseUrlRaw(),
-    messagesUrl: resolveApiUrl("/messages"),
+    messagesUrl: resolveApiUrl(relayUsesChat() ? "/chat/completions" : "/messages"),
+    apiFormat: relayUsesChat() ? "openai" : "anthropic",
     models: modelSnapshot(),
     usageSource: _usageSource ? (USAGE_SOURCE_LABEL[_usageSource] || _usageSource) : "",
   };
@@ -1997,6 +2117,7 @@ function invalidateRelayCaches() {
   clearUsageSource();
   _modelAuthStyle = "";
   _effortCache.clear();
+  _chatCompletionsOnly.clear();
 }
 
 module.exports = {
