@@ -736,18 +736,18 @@ function addRelayKey(msg) {
 // relay.js asks for the active key's API format before each generate request. In memory only, no disk read.
 function relayKeyApi() {
   const p = relayStorageFailed ? null : relayLocal.activePreset(localRelay);
-  return p ? { api: p.api || "", learned: p.learnedApi === "chat" ? "chat" : "" } : {};
+  return p ? { api: p.api || "", learned: (p.learnedApi === "chat" || p.learnedApi === "responses" ? p.learnedApi : "") } : {};
 }
 // Persists an auto-detected format on the active key. Best effort: a lost race only costs one more probe later.
 function rememberRelayKeyApi(fmt) {
   try {
     const p = relayStorageFailed ? null : relayLocal.activePreset(localRelay);
     if (!p) return;
-    const learned = fmt === "chat" ? "chat" : "";
-    if ((p.learnedApi === "chat" ? "chat" : "") === learned) return;
+    const learned = fmt === "chat" || fmt === "responses" ? fmt : "";
+    if ((p.learnedApi === "chat" || p.learnedApi === "responses" ? p.learnedApi : "") === learned) return;
     saveLocalRelay(localRelay.revision, (s) => s.presets.some((x) => x.id === p.id) ?
       relayLocal.updateKey(s, p.id, { learnedApi: learned }) : s);
-    log(learned ? "[中转站] 已记住：这个 Key 走 /v1/chat/completions" : "[中转站] 已清除这个 Key 记住的接口格式，下次重新识别");
+    log(learned ? "[中转站] 已记住：这个 Key 走 /v1/" + (learned === "chat" ? "chat/completions" : "responses") : "[中转站] 已清除这个 Key 记住的接口格式，下次重新识别");
   } catch (e) { log("remember relay API format failed: " + (e?.message || e)); }
 }
 // Legacy (pre-host-storage) relay settings can be imported only while this host has not saved its own relay yet,

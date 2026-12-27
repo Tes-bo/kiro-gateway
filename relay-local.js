@@ -232,7 +232,7 @@ function keyTail(apiKey) {
   return k.length >= 16 ? k.slice(-4) : "";
 }
 function normalApi(value) {
-  return value === "chat" || value === "messages" ? value : "";
+  return value === "chat" || value === "messages" || value === "responses" ? value : "";
 }
 // What the webview may see: names, a URL hint, the key tail, flags. Never the key or a URL with secrets.
 function publicSites(state) {
@@ -252,8 +252,8 @@ function publicSites(state) {
     const label = isGeneratedName(p.name, p.baseUrl) ? "" : String(p.name).trim();
     const api = normalApi(p.api);
     site.keys.push({ id: String(p.id), label: label || "Key " + (site.keys.length + 1), customLabel: label,
-      tail: keyTail(p.apiKey), active, api, learned: p.learnedApi === "chat" ? "chat" : "",
-      format: api || (p.learnedApi === "chat" ? "chat" : "messages") });
+      tail: keyTail(p.apiKey), active, api, learned: (p.learnedApi === "chat" || p.learnedApi === "responses" ? p.learnedApi : ""),
+      format: api || (p.learnedApi === "chat" || p.learnedApi === "responses" ? p.learnedApi : "") || "messages" });
     if (active) site.active = true;
   }
   return [...sites.values()];
@@ -296,7 +296,7 @@ function updateKey(state, id, patch) {
       if (api !== normalApi(p.api)) delete next.learnedApi;
     }
     if (Object.hasOwn(patch, "learnedApi")) {
-      if (patch.learnedApi === "chat") next.learnedApi = "chat"; else delete next.learnedApi;
+      if (patch.learnedApi === "chat" || patch.learnedApi === "responses") next.learnedApi = patch.learnedApi; else delete next.learnedApi;
     }
     return next;
   }) };

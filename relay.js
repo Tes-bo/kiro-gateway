@@ -17,6 +17,7 @@ const tls = require("tls");
 const { StringDecoder } = require("string_decoder");
 const { createHash } = require("crypto");
 const { endpointDenied, messagesDispatchDenied, anthropicToOpenAI, OpenAIToAnthropicStream } = require("./relay-openai");
+const { anthropicToResponses, ResponsesToAnthropicStream, stripResponsesThinking } = require("./relay-responses");
 
 // --- Host injection ---------------------------------------------------------------
 // extension.js calls init() during activate to hand these capabilities in. An empty implementation is the fallback,
@@ -338,23 +339,54 @@ let _modelCache = [];
 let _modelCacheAt = 0;
 let _modelAuthStyle = "";  // Auth style that succeeded last time; prefer it next time
 let _modelLastError = "";
-// Relay keys whose group refuses /v1/messages: use /v1/chat/completions directly on subsequent requests.
-// Keyed by a hash of base URL + key (two keys on one relay can sit in different groups). The learned format
-// is also persisted on the key's saved entry through host.rememberRelayApi, so this set is only the fast path.
-let _chatCompletionsOnly = new Set();
+// Endpoints a relay key's group refused this session ("messages" | "chat" | "responses"), so they are not probed again.
+// Keyed by a hash of base URL + key (two keys on one relay can sit in different groups). The format that worked is also
+// persisted on the key's saved entry through host.rememberRelayApi, so this map is only the fast path.
+const _deniedApi = new Map(); // formatKey -> Set
+const _responsesLite = new Set(); // formatKey + model: upstream rejected reasoning/include on /v1/responses
+const API_PATH = { messages: "/messages", chat: "/chat/completions", responses: "/responses" };
+const API_FORMATS = new Set(["messages", "chat", "responses"]);
 function relayFormatKey() {
   return createHash("sha256").update(baseUrlRaw() + "\n" + relayApiKey()).digest("hex").slice(0, 24);
 }
 function relayApiChoice() {
   try {
     const f = host.relayApi() || {};
-    return { api: f.api === "chat" || f.api === "messages" ? f.api : "", learned: f.learned === "chat" ? "chat" : "" };
+    return {
+      api: API_FORMATS.has(f.api) ? f.api : "",
+      // Auto mode never learns Responses any more; an old learned "responses" is ignored.
+      learned: f.learned === "chat" ? "chat" : "",
+    };
   } catch { return { api: "", learned: "" }; }
 }
-// Which endpoint the next generate request goes to. Forced choices win; "auto" uses what was learned.
-function relayUsesChat(choice = relayApiChoice()) {
-  if (choice.api) return choice.api === "chat";
-  return choice.learned === "chat" || _chatCompletionsOnly.has(relayFormatKey());
+function denyApi(fk, fmt) {
+  let d = _deniedApi.get(fk);
+  if (!d) _deniedApi.set(fk, (d = new Set()));
+  d.add(fmt);
+}
+// Endpoints to try for the next generate request, in order. A forced choice wins (that is the only way to use
+// /v1/responses). "Auto": Claude models go to /v1/messages first (chat first once the key is known to refuse messages);
+// every other model goes to /v1/chat/completions, then /v1/messages. Measured on two GPT relays, Responses cached no
+// better than Chat (one: Chat ~99%, Responses 0% on a growing conversation), so it is not probed automatically.
+function relayApiOrder(choice, model, fk = relayFormatKey()) {
+  if (choice.api) return [choice.api];
+  let order = isAnthropicModel(model)
+    ? (choice.learned === "chat" ? ["chat", "messages"] : ["messages", "chat"])
+    : ["chat", "messages"];
+  const denied = _deniedApi.get(fk);
+  if (denied) {
+    const left = order.filter((f) => !denied.has(f));
+    if (left.length) order = left;
+  }
+  return order;
+}
+// What the panel shows as the request address for the current key.
+function relayDisplayApi() {
+  const c = relayApiChoice();
+  if (c.api) return c.api;
+  if (c.learned) return c.learned;
+  const d = _deniedApi.get(relayFormatKey());
+  return d && d.has("messages") ? "chat" : "messages";
 }
 function rememberRelayApi(fmt) {
   try { host.rememberRelayApi(fmt); } catch {}
@@ -1193,12 +1225,31 @@ class AnthropicStreamConverter {
   }
 }
 
+// Cache diagnostics for the Chat Completions path: compare this request's message prefix with the previous request of
+// the same conversation and log where it first differs. Only hashes and lengths are kept, never content.
+const _cacheDiag = new Map(); // convId -> { tools, msgs: [hash] }
+function cacheDiag(convId, body) {
+  const h = (v) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 12);
+  const cur = { tools: h(body.tools || null), msgs: (body.messages || []).map(h) };
+  const prev = _cacheDiag.get(convId);
+  _cacheDiag.set(convId, cur);
+  if (_cacheDiag.size > 50) _cacheDiag.delete(_cacheDiag.keys().next().value);
+  if (!prev) { log("[缓存诊断] 会话第一次请求，" + cur.msgs.length + " 条消息"); return; }
+  let same = 0;
+  while (same < prev.msgs.length && same < cur.msgs.length && prev.msgs[same] === cur.msgs[same]) same++;
+  const m = body.messages[same];
+  log("[缓存诊断] 工具" + (prev.tools === cur.tools ? "相同" : "变了") + "；前 " + same + " / 上次 " + prev.msgs.length
+    + " 条消息一致，本次共 " + cur.msgs.length + " 条"
+    + (same < prev.msgs.length && m ? "；第 " + same + " 条（" + m.role + "，" + JSON.stringify(m).length + " 字符）开始不同" : ""));
+}
+const _noCacheKey = new Set();
 // Chat Completions fallback: OpenAI SSE -> Anthropic stream events (relay-openai.js) -> the same Kiro converter
 // the Messages path uses, so text, reasoning, tool calls, stop reasons and token usage behave identically.
 class OpenAIKiroConverter {
-  constructor(conversationId, modelId) {
+  // upstream: the parser that turns the relay's SSE lines into Anthropic events (Chat Completions by default, or Responses).
+  constructor(conversationId, modelId, upstream = null) {
     this.modelId = modelId;
-    this.oa = new OpenAIToAnthropicStream(conversationId, modelId);
+    this.oa = upstream || new OpenAIToAnthropicStream(conversationId, modelId);
     this.an = new AnthropicStreamConverter(conversationId, modelId);
   }
   feed(events) {
@@ -1208,6 +1259,8 @@ class OpenAIKiroConverter {
       if (ev.type === "message_delta" && ev.usage) {
         const total = (ev.usage.input_tokens || 0) + (ev.usage.cache_read_input_tokens || 0);
         if (total) out.push(...this.an.emitContextPct(contextUsagePercent(total, this.modelId)));
+        const hit = ev.usage.cache_read_input_tokens || 0;
+        if (total) log("[缓存] 输入 " + total + "，命中 " + hit + "（" + (100 * hit / total).toFixed(1) + "%）");
       }
       out.push(...this.an.handleEvent(ev));
     }
@@ -1572,36 +1625,94 @@ async function handleGenerate(req, res, bodyBuf) {
   log("-> [中转站/KRS] " + upstreamModel + " (kiro=" + kiroModel
     + (effort ? ", 档位=" + effort : "") + ") conv=" + convId);
 
-  // Endpoint choice per key: "auto" tries /v1/messages first and, when the key's group refuses it, switches to
-  // /v1/chat/completions and remembers that (in memory and on the saved key), so only the first request pays
-  // one rejected call. A forced choice in the key's settings skips the probe entirely.
+  // Endpoint choice per key (see relayApiOrder). An endpoint the key's group refuses is skipped for the rest of the
+  // session and the format that worked is remembered on the saved key, so only the first request pays a rejected call.
   const apiChoice = relayApiChoice();
   const formatKey = relayFormatKey();
-  let useChat = relayUsesChat(apiChoice);
   const canFallback = apiChoice.api === "";
-  const chatHeaders = { ...headers };
-  delete chatHeaders["anthropic-version"];
-  delete chatHeaders["x-api-key"];
-  const sendChat = () => requestUpstream("POST", resolveApiUrl("/chat/completions"), chatHeaders,
-    JSON.stringify(anthropicToOpenAI(anthropicBody)));
-  if (useChat) log("-> [中转站/KRS] 使用 /v1/chat/completions（" + (apiChoice.api ? "手动指定" : "已自动识别") + "）");
-
+  const order = relayApiOrder(apiChoice, upstreamModel, formatKey);
+  const oaHeaders = { ...headers };
+  delete oaHeaders["anthropic-version"];
+  delete oaHeaders["x-api-key"];
+  const replay = (t, r) => {
+    const pt = new (require("stream").PassThrough)();
+    pt.end(t);
+    return { statusCode: r.statusCode, headers: r.headers, body: pt };
+  };
+  // Built before anything strips the Responses reasoning out of the Anthropic body.
+  const liteKey = formatKey + "\n" + upstreamModel;
+  const respBody = order.includes("responses")
+    ? anthropicToResponses(anthropicBody, { cacheKey: _noCacheKey.has(formatKey) ? "" : convId, lite: _responsesLite.has(liteKey) })
+    : null;
+  const sendResponses = async () => {
+    const url = resolveApiUrl(API_PATH.responses);
+    cacheDiag(convId, { tools: respBody.tools, messages: respBody.input });
+    let r = await requestUpstream("POST", url, oaHeaders, JSON.stringify(respBody));
+    for (let i = 0; i < 2 && r.statusCode === 400; i++) {
+      const t = await readBody(r.body);
+      if (respBody.prompt_cache_key && /prompt_cache_key/i.test(t)) {
+        log("[缓存] 上游不接受 prompt_cache_key，去掉后重发");
+        _noCacheKey.add(formatKey);
+        delete respBody.prompt_cache_key;
+      } else if ((respBody.reasoning || respBody.include) && /reasoning|include|encrypted|summary/i.test(t)) {
+        log("-> [中转站/KRS] 上游不接受 reasoning 参数（" + upstreamModel + "），去掉后重发");
+        _responsesLite.add(liteKey);
+        delete respBody.reasoning;
+        delete respBody.include;
+        respBody.input = respBody.input.filter((x) => x.type !== "reasoning");
+      } else return replay(t, r);
+      r = await requestUpstream("POST", url, oaHeaders, JSON.stringify(respBody));
+    }
+    return r;
+  };
+  // prompt_cache_key keeps one conversation on the same upstream cache; a relay that rejects the field gets it dropped.
+  let chatBody = null;
+  const sendChat = async () => {
+    if (!chatBody) {
+      chatBody = anthropicToOpenAI(stripResponsesThinking(anthropicBody));
+      if (!_noCacheKey.has(formatKey)) chatBody.prompt_cache_key = convId;
+    }
+    cacheDiag(convId, chatBody);
+    let r = await requestUpstream("POST", resolveApiUrl(API_PATH.chat), oaHeaders, JSON.stringify(chatBody));
+    if (r.statusCode === 400 && chatBody.prompt_cache_key) {
+      const t = await readBody(r.body);
+      if (!/prompt_cache_key/i.test(t)) return replay(t, r);
+      log("[缓存] 上游不接受 prompt_cache_key，去掉后重发");
+      _noCacheKey.add(formatKey);
+      delete chatBody.prompt_cache_key;
+      r = await requestUpstream("POST", resolveApiUrl(API_PATH.chat), oaHeaders, JSON.stringify(chatBody));
+    }
+    return r;
+  };
+  // Thinking blocks that hold Responses reasoning would be rejected by Anthropic, so they never go to /v1/messages.
+  const sendMessages = () => requestUpstream("POST", targetUrl, headers, JSON.stringify(stripResponsesThinking(anthropicBody)));
+  const send = { responses: sendResponses, chat: sendChat, messages: sendMessages };
+  const refused = (fmt, status, t) => {
+    if (fmt === "messages") return messagesDispatchDenied(status, t);
+    if (endpointDenied(status, t)) return true;
+    return fmt === "responses" && status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429
+      && /responses/i.test(t) && /not (supported|allowed|found|implemented)|unsupported|invalid url|unknown/i.test(t);
+  };
+  let fmt = order[0];
+  if (fmt !== "messages") log("-> [中转站/KRS] 使用 /v1" + API_PATH[fmt] + "（" + (apiChoice.api ? "手动指定" : "自动") + "）");
   let upstream;
   let errText = null;
   try {
-    upstream = useChat ? await sendChat() : await requestUpstream("POST", targetUrl, headers, payload);
-    if (!useChat && canFallback && (upstream.statusCode < 200 || upstream.statusCode >= 300)) {
+    for (let i = 0; ; i++) {
+      fmt = order[i];
+      errText = null;
+      upstream = await send[fmt]();
+      if (upstream.statusCode >= 200 && upstream.statusCode < 300) break;
+      if (!canFallback || i + 1 >= order.length) break;
       errText = await readBody(upstream.body);
-      if (messagesDispatchDenied(upstream.statusCode, errText)) {
-        log("→ [中转站/KRS] 上游不允许 /v1/messages（HTTP " + upstream.statusCode + "），改走 /v1/chat/completions");
-        useChat = true;
-        errText = null;
-        upstream = await sendChat();
-        if (upstream.statusCode >= 200 && upstream.statusCode < 300) {
-          _chatCompletionsOnly.add(formatKey);
-          if (apiChoice.learned !== "chat") rememberRelayApi("chat");
-        }
-      }
+      if (!refused(fmt, upstream.statusCode, errText)) break;
+      denyApi(formatKey, fmt);
+      log("→ [中转站/KRS] 上游不允许 /v1" + API_PATH[fmt] + "（HTTP " + upstream.statusCode + "），改走 /v1" + API_PATH[order[i + 1]]);
+    }
+    if (canFallback && upstream.statusCode >= 200 && upstream.statusCode < 300) {
+      const denied = _deniedApi.get(formatKey);
+      if (fmt === "chat" && apiChoice.learned !== "chat" && denied && denied.has("messages")) rememberRelayApi("chat");
+      else if (fmt === "messages" && apiChoice.learned === "chat") rememberRelayApi("");
     }
   } catch (e) {
     const msg = e?.message || String(e);
@@ -1623,9 +1734,9 @@ async function handleGenerate(req, res, bodyBuf) {
     if (errText === null) errText = await readBody(upstream.body);
     // A key auto-detected as OpenAI-only that now has /v1/chat/completions refused too goes back to probing
     // /v1/messages next turn. Transient errors (429/5xx) keep the learned format.
-    if (useChat && canFallback && endpointDenied(upstream.statusCode, errText)) {
-      _chatCompletionsOnly.delete(formatKey);
-      if (apiChoice.learned === "chat") rememberRelayApi("");
+    if (canFallback && fmt !== "messages" && refused(fmt, upstream.statusCode, errText)) {
+      denyApi(formatKey, fmt);
+      if (apiChoice.learned === fmt) rememberRelayApi("");
     }
     log("!! [中转站/KRS] 上游 HTTP " + upstream.statusCode + ": " + errText.slice(0, 300));
     endOnce(false);
@@ -1646,13 +1757,17 @@ async function handleGenerate(req, res, bodyBuf) {
   }
 
   beginEventStream(res);
-  await pumpStream(res, upstream.body, convId, upstreamModel, endOnce, useChat);
+  await pumpStream(res, upstream.body, convId, upstreamModel, endOnce, fmt);
 }
 
 // Read the upstream SSE, translate, and write as it arrives. Nothing is written to disk and the whole body is never buffered, so the user sees character-by-character output.
-function pumpStream(res, body, convId, modelId, endOnce, isOpenAI = false) {
+function pumpStream(res, body, convId, modelId, endOnce, fmt = "messages") {
   return new Promise((resolve) => {
-    const converter = isOpenAI ? new OpenAIKiroConverter(convId, modelId) : new AnthropicStreamConverter(convId, modelId);
+    const converter = fmt === "responses"
+      ? new OpenAIKiroConverter(convId, modelId, new ResponsesToAnthropicStream(convId, modelId))
+      : fmt === "chat" || fmt === true
+        ? new OpenAIKiroConverter(convId, modelId)
+        : new AnthropicStreamConverter(convId, modelId);
     const decoder = new StringDecoder("utf8");
     let buffer = "";
     let clientClosed = false;
@@ -2103,8 +2218,8 @@ function relaySnapshot() {
   return {
     configured: relayConfigured(),
     baseUrl: baseUrlRaw(),
-    messagesUrl: resolveApiUrl(relayUsesChat() ? "/chat/completions" : "/messages"),
-    apiFormat: relayUsesChat() ? "openai" : "anthropic",
+    messagesUrl: resolveApiUrl(API_PATH[relayDisplayApi()]),
+    apiFormat: { responses: "responses", chat: "openai", messages: "anthropic" }[relayDisplayApi()],
     models: modelSnapshot(),
     usageSource: _usageSource ? (USAGE_SOURCE_LABEL[_usageSource] || _usageSource) : "",
   };
@@ -2117,7 +2232,8 @@ function invalidateRelayCaches() {
   clearUsageSource();
   _modelAuthStyle = "";
   _effortCache.clear();
-  _chatCompletionsOnly.clear();
+  _deniedApi.clear();
+  _responsesLite.clear();
 }
 
 module.exports = {

@@ -12,7 +12,7 @@
 function endpointDenied(status, text) {
   if (status < 400 || status >= 500) return false;
   const t = String(text || "");
-  if (/does not allow\s+\S*\/?v1\/(messages|chat\/completions)|\bdispatch\b/i.test(t)) return true;
+  if (/does not allow\s+\S*\/?v1\/(messages|chat\/completions|responses)|\bdispatch\b/i.test(t)) return true;
   // Some relays answer an unsupported endpoint with a plain 404/405.
   if ((status === 404 || status === 405) && !/model/i.test(t)) return true;
   return false;
